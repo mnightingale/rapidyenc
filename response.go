@@ -6,13 +6,27 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"unicode"
 )
 
 type Response struct {
-	Metadata     ResponseMeta
-	Data         []byte
+	Metadata ResponseMeta
+	// Data holds the decoded payload. It stays nil when the response was streamed
+	// to a sink given to Decoder.Expect instead.
+	Data []byte
+	// Request is the value passed to Decoder.Expect for the request this answers,
+	// or nil when Expect was not used.
+	Request any
+	// SinkFailed reports that a write to the sink failed, so the body was decoded
+	// but not kept. The response was still read to its end, so the connection is
+	// usable; the article has to be fetched again.
+	SinkFailed bool
+	// SinkError is the error the failed write returned, held rather than returned
+	// from Next so the response could be read to its end first.
+	SinkError    error
+	sink         io.WriterAt // where the body goes instead of Data, if set
 	state        State
 	eof          bool
 	body         bool
@@ -340,7 +354,44 @@ func (r *Response) makeRoom() {
 	r.Data = newData
 }
 
-// decodeYenc decodes body data from buf into r.Data until buf runs out or
+// hasSink is whether the body goes to a sink rather than into r.Data.
+func (r *Response) hasSink() bool {
+	return r.sink != nil
+}
+
+// writeSink hands decoded bytes to the sink.
+//
+// A failure is recorded rather than returned. Returning it would abandon the decoder
+// mid-response, leaving the rest of the article to be read as the start of the next
+// one, so one failed write would cost the whole connection instead of one article.
+// The response is read to its end with the body discarded instead.
+func (r *Response) writeSink(decoded []byte) {
+	if r.SinkFailed {
+		return
+	}
+
+	if _, err := r.sink.WriteAt(decoded, r.Metadata.Offset+r.Metadata.BytesProduced); err != nil {
+		r.SinkFailed = true
+		r.SinkError = err
+	}
+}
+
+// keep records decoded bytes, in the sink or in r.Data unless the body has
+// outgrown yencMaxPartSize and is being discarded.
+func (r *Response) keep(decoded []byte) {
+	if r.oversized {
+		return
+	}
+	if r.hasSink() {
+		r.writeSink(decoded)
+	} else {
+		r.Data = r.Data[:len(r.Data)+len(decoded)]
+	}
+	r.Metadata.CRC = crcUpdate(r.Metadata.CRC, decoded)
+	r.Metadata.BytesProduced += int64(len(decoded))
+}
+
+// decodeYenc decodes body data from buf into r.Data, or the sink, until buf runs out or
 // the body ends, in chunks that fit r.Data. Only the end of buf is the end
 // of the input, so the decoder state carries from one chunk to the next and
 // the adjustments for a partial "\r\n=y" are made once, after the last chunk.
@@ -349,28 +400,34 @@ func (r *Response) decodeYenc(decoder *Decoder, buf []byte) (consumed int, err e
 		return 0, nil
 	}
 
-	r.ensureData(decoder)
+	if !r.hasSink() {
+		r.ensureData(decoder)
+	}
 
 	end := EndNone
 	for consumed < len(buf) && end == EndNone {
-		if len(r.Data) == cap(r.Data) {
-			r.makeRoom()
-		}
-		offset := len(r.Data)
 		chunk := buf[consumed:]
-		chunk = chunk[:min(len(chunk), cap(r.Data)-offset)]
+		var out []byte
+		if r.hasSink() {
+			out = decoder.decodeScratch(len(chunk))
+		} else {
+			if len(r.Data) == cap(r.Data) {
+				r.makeRoom()
+			}
+			offset := len(r.Data)
+			chunk = chunk[:min(len(chunk), cap(r.Data)-offset)]
+			out = r.Data[offset : offset+len(chunk)]
+		}
 
 		var n int
 		var decoded []byte
-		n, decoded, r.state, end, err = decodeIncremental(r.Data[offset:offset+len(chunk)], chunk, r.state)
+		n, decoded, r.state, end, err = decodeIncremental(out, chunk, r.state)
 		if err != nil {
 			return consumed, err
 		}
 		consumed += n
-		if produced := len(decoded); produced > 0 && !r.oversized {
-			r.Data = r.Data[:offset+produced]
-			r.Metadata.CRC = crcUpdate(r.Metadata.CRC, decoded)
-			r.Metadata.BytesProduced += int64(produced)
+		if len(decoded) > 0 {
+			r.keep(decoded)
 		}
 		if n == 0 {
 			break
