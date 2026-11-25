@@ -1,6 +1,7 @@
 package rapidyenc
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -25,5 +26,29 @@ func TestDecodeGeneric(t *testing.T) {
 			require.Equal(t, n, len(tc.raw))
 			require.Equal(t, []byte(tc.expected), d)
 		})
+	}
+}
+
+// TestDecodeTrailingCRLF: input that ends in "\r\n" is consumed whole, as
+// rapidyenc's C decoder does, and leaves the state at StateCRLF.
+func TestDecodeTrailingCRLF(t *testing.T) {
+	decoders := []struct {
+		name   string
+		decode func(dst, src []byte, state State) (int, []byte, State, End, error)
+	}{
+		{"decodeIncremental", decodeIncremental},
+		{"decodeGeneric", decodeGeneric},
+	}
+	for _, n := range []int{0, 1, 62, 127, 200, 1000} {
+		src := append(bytes.Repeat([]byte("a"), n), '\r', '\n')
+		for _, d := range decoders {
+			dst := make([]byte, len(src))
+			nSrc, out, state, end, err := d.decode(dst, src, StateNone)
+			require.NoError(t, err)
+			require.Equal(t, len(src), nSrc, "%s, %d bytes", d.name, len(src))
+			require.Equal(t, StateCRLF, state, "%s, %d bytes", d.name, len(src))
+			require.Equal(t, EndNone, end, "%s, %d bytes", d.name, len(src))
+			require.Equal(t, bytes.Repeat([]byte{'a' - 42}, n), out, "%s, %d bytes", d.name, len(src))
+		}
 	}
 }
