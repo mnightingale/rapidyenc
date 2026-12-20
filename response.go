@@ -377,16 +377,9 @@ func (r *Response) decodeYenc(decoder *Decoder, buf []byte) (consumed int, err e
 		r.body = false
 		consumed -= 2 // Back up to include "=y" for header processing
 	case EndArticle:
-		// Found ".\r\n" - NNTP article terminator, exit body mode
+		// Consumed "\r\n.\r\n" - NNTP article terminator, the response ends here
 		r.body = false
-		if consumed >= 3 {
-			consumed -= 3 // Back up to include ".\r\n" for terminator detection
-		} else {
-			// The terminator began in an earlier call (an earlier read, or
-			// input that ensureData cut short), so the line parser won't
-			// see it: the response ends here.
-			r.eof = true
-		}
+		r.eof = true
 	}
 
 	return consumed, nil
