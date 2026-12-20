@@ -449,45 +449,25 @@ func (r *Response) decodeUU(line []byte) error {
 		}
 
 		line = line[1:] // skip length byte
-		reader := bytes.NewReader(line)
-
 		decoded := make([]byte, 0, effLen)
 
-		uu := func() (byte, error) {
-			b, err := reader.ReadByte()
-			if err != nil {
-				return 0, err
+		// Each group of 4 characters encodes 3 bytes; a final group of 2 or 3
+		// characters, without padding, encodes 1 or 2.
+		for effLen > 0 && len(line) >= 2 {
+			chunk := min(effLen, 3, len(line)-1)
+			var c [4]byte
+			for i := range chunk + 1 {
+				c[i] = byte(decodeUUChar(line[i]))
 			}
-			return byte(decodeUUChar(b)), nil
-		}
-
-		var err error
-		var c0, c1, c2, c3 byte
-
-		for ; effLen > 0 && reader.Len() >= 4; effLen -= 3 {
-			chunk := min(effLen, 3)
-			if c0, err = uu(); err != nil {
-				break
-			}
-			if c1, err = uu(); err != nil {
-				break
-			}
-			c2 = 0
-			decoded = append(decoded, c0<<2|c1>>4)
-
+			decoded = append(decoded, c[0]<<2|c[1]>>4)
 			if chunk > 1 {
-				if c2, err = uu(); err != nil {
-					break
-				}
-				decoded = append(decoded, c1<<4|c2>>2)
+				decoded = append(decoded, c[1]<<4|c[2]>>2)
 			}
-
 			if chunk > 2 {
-				if c3, err = uu(); err != nil {
-					break
-				}
-				decoded = append(decoded, c2<<6|c3)
+				decoded = append(decoded, c[2]<<6|c[3])
 			}
+			line = line[min(4, len(line)):]
+			effLen -= chunk
 		}
 
 		if effLen > 0 {

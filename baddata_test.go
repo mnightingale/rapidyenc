@@ -2,6 +2,7 @@ package rapidyenc
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -94,4 +95,27 @@ func TestBadDataUnsetForValidUUFile(t *testing.T) {
 	response, err := dec.Next()
 	require.NoError(t, err)
 	require.False(t, response.Metadata.BadData)
+}
+
+// Some encoders end a line with a group of 2 or 3 characters, without the
+// padding that would make it 4.
+func TestUUShortFinalGroup(t *testing.T) {
+	for _, n := range []int{1, 2, 4, 5, 44} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			data := bytes.Repeat([]byte("xyz"), 15)[:n]
+			line := uuLine(data)
+			line = line[:1+4*(n/3)+(n%3)+1]
+			response := decodeUU(t, line)
+			require.Equal(t, append(bytes.Repeat([]byte("abcdefghi"), 15), data...), response.Data)
+			require.False(t, response.Metadata.BadData)
+		})
+	}
+}
+
+// A final group of a single character cannot encode a byte.
+func TestBadDataSingleCharGroup(t *testing.T) {
+	line := uuLine([]byte("abcd"))
+	response := decodeUU(t, line[:1+4+1])
+	require.Equal(t, append(bytes.Repeat([]byte("abcdefghi"), 15), "abc"...), response.Data)
+	require.True(t, response.Metadata.BadData)
 }
