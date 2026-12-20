@@ -9,6 +9,8 @@ import (
 
 var (
 	compactLUT [32768][16]byte
+	// decodeBlocks is the SIMD kernel decodeIncremental uses.
+	decodeBlocks blockDecoder = decodeNEON
 )
 
 func init() {
@@ -32,7 +34,7 @@ func init() {
 }
 
 func decodeIncremental(dest, src []byte, state State) (nSrc int, decoded []byte, pState State, end End, err error) {
-	return decodeSIMD(64, dest, src, state, decodeNEON)
+	return decodeSIMD(64, dest, src, state, decodeBlocks)
 }
 
 var (

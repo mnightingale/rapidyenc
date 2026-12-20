@@ -11,11 +11,15 @@ import (
 var (
 	compactLUT        [32768][16]byte
 	decodeIncremental func(dest, src []byte, state State) (nSrc int, decoded []byte, pState State, end End, err error)
+	// decodeBlocks is the SIMD kernel decodeIncremental uses, or nil when it
+	// falls back to decodeGeneric.
+	decodeBlocks blockDecoder
 )
 
 func init() {
 	if archsimd.X86.AVX2() {
 		initAVX2()
+		decodeBlocks = decodeSIMDAVX2[isaAVX2]
 		decodeIncremental = decodeAVX2
 		decoderKernel = "AVX2"
 	} else {
@@ -25,7 +29,7 @@ func init() {
 }
 
 func decodeAVX2(dest, src []byte, state State) (nSrc int, decoded []byte, pState State, end End, err error) {
-	return decodeSIMD(64, dest, src, state, decodeSIMDAVX2[isaAVX2])
+	return decodeSIMD(64, dest, src, state, decodeBlocks)
 }
 
 // isaLevel orders the instruction sets the AVX2 decode kernel can target, as
