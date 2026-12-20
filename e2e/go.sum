@@ -1,0 +1,4 @@
+github.com/go-while/nntp-testkit v0.18.0 h1:uuvMaeqWSgEPe9pwM1Bv5L87jJ1sjMAjKzza/smB1fc=
+github.com/go-while/nntp-testkit v0.18.0/go.mod h1:ToP/P8mZXHw5kBz8er8EmSG3ZHyVF4pR5iuauD2MyTM=
+golang.org/x/sys v0.51.0 h1:GiQbI5SIsPK6ijvHbEJTccHfVpu1NeUOzk2I0ojkU/s=
+golang.org/x/sys v0.51.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=
