@@ -145,7 +145,7 @@ jobs:
         with:
           pattern: librapidyenc_*
           merge-multiple: true
-      - uses: stefanzweifel/git-auto-commit-action@v5
+      - uses: stefanzweifel/git-auto-commit-action@v7
         with:
           file_pattern: '*.a'
           commit_message: Built rapidyenc
