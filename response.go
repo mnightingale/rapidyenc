@@ -21,6 +21,7 @@ type Response struct {
 	hasEnd       bool
 	hasCrc       bool
 	hasEmptyLine bool // for article requests has the empty line separating headers and body been seen
+	oversized    bool // the body outgrew yencMaxPartSize and was discarded
 }
 
 const nntpHelp = 100
@@ -54,6 +55,9 @@ func (r *Response) metaError() error {
 	if r.Metadata.Format == FormatYenc {
 		if !r.hasBegin {
 			return fmt.Errorf("[rapidyenc] end of article without finding \"=ybegin\" header: %w", ErrDataMissing)
+		}
+		if r.oversized {
+			return fmt.Errorf("[rapidyenc] body larger than %d bytes discarded: %w", yencMaxPartSize, ErrDataCorruption)
 		}
 		if !r.hasEnd {
 			return fmt.Errorf("[rapidyenc] end of article without finding \"=yend\" trailer: %w", ErrDataCorruption)
@@ -319,9 +323,18 @@ func (r *Response) ensureData(decoder *Decoder) {
 	}
 }
 
-// makeRoom doubles the capacity of a full r.Data.
+// makeRoom gives a full r.Data more capacity, up to yencMaxPartSize. A body
+// that would outgrow that is discarded: r.Data is emptied and later output
+// overwrites it, so the rest of the body is still decoded to stay in step.
 func (r *Response) makeRoom() {
-	newData := make([]byte, len(r.Data), 2*cap(r.Data))
+	if cap(r.Data) >= yencMaxPartSize {
+		r.oversized = true
+		r.Data = r.Data[:0]
+		r.Metadata.BytesProduced = 0
+		r.Metadata.CRC = 0
+		return
+	}
+	newData := make([]byte, len(r.Data), min(2*cap(r.Data), yencMaxPartSize))
 	copy(newData, r.Data)
 	r.Data = newData
 }
@@ -353,7 +366,7 @@ func (r *Response) decodeYenc(decoder *Decoder, buf []byte) (consumed int, err e
 			return consumed, err
 		}
 		consumed += n
-		if produced := len(decoded); produced > 0 {
+		if produced := len(decoded); produced > 0 && !r.oversized {
 			r.Data = r.Data[:offset+produced]
 			r.Metadata.CRC = crcUpdate(r.Metadata.CRC, decoded)
 			r.Metadata.BytesProduced += int64(produced)
