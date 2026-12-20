@@ -34,9 +34,10 @@ var escapedLUT [256]uint16
 
 // rapidyenc_encode_ex
 func encodeGeneric(lineSize int, colOffset *int, src []byte, dest []byte, doEnd bool) []byte {
-	// check len?
-
 	length := len(src)
+	if length < 1 {
+		return dest[:0]
+	}
 	pos := 0
 	write := 0
 	col := *colOffset
