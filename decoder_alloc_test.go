@@ -13,13 +13,14 @@ import (
 
 // Response.Data is handed to the caller and keeps its capacity for the lifetime
 // of the response, so anything allocated beyond the decoded length is overhead
-// the caller cannot reclaim. It is sized once, from the =ypart range.
+// the caller cannot reclaim. It is sized from the =ypart range, growing past
+// yencMaxInitialSize only as the body arrives.
 func wantCap(partSize int) int {
 	return max(partSize+64, yencMinBufferSize)
 }
 
 func TestDecodeNoExcessAllocation(t *testing.T) {
-	for _, size := range []int{1, 100, 1000, 5000, 100_000, 768_000} {
+	for _, size := range []int{1, 100, 1000, 5000, 100_000, 768_000, yencMaxInitialSize, 3_000_000, 9_000_000} {
 		raw := bytes.Repeat([]byte("abcdefgh"), size/8+1)[:size]
 
 		encoded, err := body(raw)
@@ -111,4 +112,13 @@ func TestDecodeSinglePartIgnoresBeginSize(t *testing.T) {
 	response, err = NewDecoder(stream, WithStatusLineAlreadyRead()).Next()
 	require.NoError(t, err)
 	require.Equal(t, raw, response.Data)
+}
+
+// A =ypart range with no body to back it allocates no more than
+// yencMaxInitialSize.
+func TestDecodeYpartSizeCapped(t *testing.T) {
+	in := "=ybegin part=1 total=1 line=128 size=10000000 name=x\r\n=ypart begin=1 end=10000000\r\n\x8b\r\n=yend size=1 part=1\r\n.\r\n"
+	response, _ := NewDecoder(bytes.NewReader([]byte(in)), WithStatusLineAlreadyRead()).Next()
+	require.NotNil(t, response)
+	require.Equal(t, yencMaxInitialSize, cap(response.Data))
 }

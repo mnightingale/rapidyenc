@@ -35,7 +35,7 @@ func TestYpartBounds(t *testing.T) {
 }
 
 // A header size close to MaxInt64 must clamp rather than overflow the margin,
-// and only the =ypart range sizes the buffer.
+// only the =ypart range sizes the buffer, and never beyond yencMaxInitialSize.
 func TestExpectedSizeClamped(t *testing.T) {
 	cases := []struct {
 		hasPart  bool
@@ -46,9 +46,11 @@ func TestExpectedSizeClamped(t *testing.T) {
 		{true, 100, 0, yencMinBufferSize},
 		{true, 0, 0, yencMinBufferSize},
 		{true, -1, -1, yencMinBufferSize},
-		{true, 1 << 20, 0, 1<<20 + 64},
-		{true, 1 << 40, 0, yencMaxPartSize},
-		{true, math.MaxInt64, 0, yencMaxPartSize},
+		{true, 500_000, 0, 500_000 + 64},
+		{true, yencMaxInitialSize - 64, 0, yencMaxInitialSize},
+		{true, yencMaxInitialSize, 0, yencMaxInitialSize},
+		{true, 1 << 40, 0, yencMaxInitialSize},
+		{true, math.MaxInt64, 0, yencMaxInitialSize},
 		{true, 0, math.MaxInt64, yencMinBufferSize},
 		{false, 1 << 20, 1 << 20, yencMinBufferSize},
 		{false, math.MaxInt64, math.MaxInt64, yencMinBufferSize},

@@ -282,27 +282,27 @@ func isMultiline(code int) bool {
 }
 
 const (
-	yencMaxPartSize   = 10 * 1024 * 1024 // 10 MiB
-	yencMinBufferSize = 1024
+	yencMaxPartSize    = 10 * 1024 * 1024 // 10 MiB
+	yencMaxInitialSize = 1024 * 1024
+	yencMinBufferSize  = 64 * 1024
 )
 
-// computeExpectedSize sizes the output buffer from the =ypart range. The
-// =ybegin size is not used, so a body without =ypart starts at
-// yencMinBufferSize and grows as it is decoded.
-func (r *Response) computeExpectedSize() int {
-	var base int64
-	if r.hasPart {
-		base = r.Metadata.PartSize
+// partSizeHint is the buffer size the =ypart range asks for, or 0 without one.
+// The =ybegin size is not used.
+func (r *Response) partSizeHint() int {
+	if !r.hasPart || r.Metadata.PartSize <= 0 {
+		return 0
 	}
 	// Clamp before the margin is added; a header size near MaxInt64 would
 	// overflow, and int(base) would truncate on a 32-bit platform
-	base = min(base, yencMaxPartSize)
-	expected := int(base) + 64 // small margin to see the end of yEnc data
+	base := min(r.Metadata.PartSize, yencMaxPartSize)
+	return min(int(base)+64, yencMaxPartSize) // small margin to see the end of yEnc data
+}
 
-	expected = max(expected, yencMinBufferSize)
-	expected = min(expected, yencMaxPartSize)
-
-	return expected
+// computeExpectedSize is the size of the first buffer: the =ypart hint, but
+// no more than yencMaxInitialSize until the body has shown it needs more.
+func (r *Response) computeExpectedSize() int {
+	return min(max(r.partSizeHint(), yencMinBufferSize), yencMaxInitialSize)
 }
 
 // ensureData sizes r.Data from the yEnc header metadata on first use.
@@ -324,7 +324,8 @@ func (r *Response) ensureData(decoder *Decoder) {
 	}
 }
 
-// makeRoom gives a full r.Data more capacity, up to yencMaxPartSize. A body
+// makeRoom gives a full r.Data more capacity, doubling it but stopping at the
+// =ypart hint while that is still ahead, up to yencMaxPartSize. A body
 // that would outgrow that is discarded: r.Data is emptied and later output
 // overwrites it, so the rest of the body is still decoded to stay in step.
 func (r *Response) makeRoom() {
@@ -335,7 +336,11 @@ func (r *Response) makeRoom() {
 		r.Metadata.CRC = 0
 		return
 	}
-	newData := make([]byte, len(r.Data), min(2*cap(r.Data), yencMaxPartSize))
+	newCap := 2 * cap(r.Data)
+	if hint := r.partSizeHint(); hint > cap(r.Data) {
+		newCap = min(newCap, hint)
+	}
+	newData := make([]byte, len(r.Data), min(newCap, yencMaxPartSize))
 	copy(newData, r.Data)
 	r.Data = newData
 }
