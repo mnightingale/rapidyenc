@@ -112,7 +112,7 @@ The second argument is an `io.WriterAt` for the decoded body, or `nil` to collec
 f, err := os.Create("output.bin")
 
 dec := rapidyenc.NewDecoder(conn, rapidyenc.WithStatusLineAlreadyRead())
-dec.Expect(articleID, f)
+dec.Expect(articleID, f, rapidyenc.WithSinkEnd(fileSize))
 response, err := dec.Next()
 // response.Request is articleID, response.Data is nil, the payload is in f
 ```
@@ -128,10 +128,11 @@ BenchmarkUnknownSize/Data   2411261 ns/op   3479 MB/s   33523402 B/op   27 alloc
 BenchmarkUnknownSize/Sink   1578686 ns/op   5314 MB/s        600 B/op   15 allocs/op
 ```
 
-Three things to know:
+Four things to know:
 
 - A failed write does not abort the response. The rest of it still has to be read or the connection is left mid-article, so the body is discarded and the failure reported as `Response.SinkFailed` and `Response.SinkError` once the response completes. The article has to be fetched again; the connection does not.
 - Bytes reach the sink before they are validated. The size and CRC32 in `=yend` can only be checked once the response ends, so `Next` may return `ErrDataCorruption` or `ErrCrcMismatch` after a whole part has already been written.
+- A body is not written when the headers give it no safe place: an `=ypart` without a valid range, a second body in the same response, or, with `WithSinkEnd(fileSize)`, a range that ends past the file. That is reported as `SinkFailed` with a `SinkError` wrapping `ErrNotPlaced`. Bytes past the `=ypart` range are dropped and reported by the size check.
 - uuencoded responses are never sent to the sink. uu carries no offset for a part to be placed at, so every part would land at offset 0 and overwrite the last. They are buffered into `Response.Data` instead, as `ResponseMeta.Format` reports.
 
 `Pending` is the requests still awaiting a response, oldest first, and `ClearExpected` drops them all for a connection being reset. Both include the response currently arriving, since a request is paired as soon as its first byte shows up and a connection mid-article is not idle.

@@ -27,10 +27,15 @@ type Response struct {
 	// from Next so the response could be read to its end first.
 	SinkError    error
 	sink         io.WriterAt // where the body goes instead of Data, if set
+	sinkEnd      int64       // bound given to WithSinkEnd, 0 for none
+	sinkPlaced   bool        // sinkBase and sinkLimit are set for this body
+	sinkBase     int64       // sink position of the body's first byte
+	sinkLimit    int64       // sink position no write reaches, -1 for none
 	state        State
 	eof          bool
 	body         bool
 	hasPart      bool
+	partValid    bool // =ypart had begin >= 1 and end >= begin
 	hasBegin     bool
 	hasEnd       bool
 	hasCrc       bool
@@ -359,25 +364,81 @@ func (r *Response) hasSink() bool {
 	return r.sink != nil
 }
 
-// writeSink hands decoded bytes to the sink.
+// rejectSink stops the body reaching the sink because the headers give it no
+// safe place there.
+func (r *Response) rejectSink(reason string) {
+	if r.hasSink() && !r.SinkFailed {
+		r.SinkFailed = true
+		r.SinkError = fmt.Errorf("[rapidyenc] %s: %w", reason, ErrNotPlaced)
+	}
+}
+
+// placeSink decides, once per response, where in the sink the body goes and how
+// far it may run, from the headers seen before its first byte.
+func (r *Response) placeSink() {
+	r.sinkPlaced = true
+	r.sinkLimit = -1
+
+	end := int64(-1)
+	switch {
+	case r.hasPart && !r.partValid:
+		r.rejectSink("=ypart without a valid begin and end")
+		return
+	case r.hasPart:
+		r.sinkBase = r.Metadata.Offset
+		end = r.Metadata.Offset + r.Metadata.PartSize
+	case r.Metadata.FileSize > 0:
+		end = r.Metadata.FileSize
+	}
+	if r.sinkEnd > 0 && end > r.sinkEnd {
+		r.rejectSink(fmt.Sprintf("part ends at %d, past the end of the sink at %d", end, r.sinkEnd))
+		return
+	}
+	r.sinkLimit = end
+	if r.sinkEnd > 0 && end < 0 {
+		r.sinkLimit = r.sinkEnd
+	}
+}
+
+// writeSink hands decoded bytes to the sink, up to the body's limit there.
 //
 // A failure is recorded rather than returned. Returning it would abandon the decoder
 // mid-response, leaving the rest of the article to be read as the start of the next
 // one, so one failed write would cost the whole connection instead of one article.
 // The response is read to its end with the body discarded instead.
 func (r *Response) writeSink(decoded []byte) {
+	if !r.sinkPlaced {
+		r.placeSink()
+	}
 	if r.SinkFailed {
 		return
 	}
 
-	if _, err := r.sink.WriteAt(decoded, r.Metadata.Offset+r.Metadata.BytesProduced); err != nil {
+	// Bytes past a part's declared end are dropped and reported by the size check;
+	// running past the end of the sink fails the write
+	pos := r.sinkBase + r.Metadata.BytesProduced
+	pastEnd := false
+	if r.sinkLimit >= 0 && pos+int64(len(decoded)) > r.sinkLimit {
+		decoded = decoded[:max(0, r.sinkLimit-pos)]
+		pastEnd = r.sinkLimit == r.sinkEnd
+	}
+
+	var err error
+	if len(decoded) > 0 {
+		_, err = r.sink.WriteAt(decoded, pos)
+	}
+	if err != nil {
 		r.SinkFailed = true
 		r.SinkError = err
+	} else if pastEnd {
+		r.SinkFailed = true
+		r.SinkError = fmt.Errorf("[rapidyenc] body runs past the end of the sink at %d: %w", r.sinkEnd, ErrNotPlaced)
 	}
 }
 
 // keep records decoded bytes, in the sink or in r.Data unless the body has
-// outgrown yencMaxPartSize and is being discarded.
+// outgrown yencMaxPartSize and is being discarded. A sink is bounded by the
+// =ypart range and WithSinkEnd instead.
 func (r *Response) keep(decoded []byte) {
 	if r.oversized {
 		return
@@ -546,6 +607,9 @@ func (r *Response) decodeUU(line []byte) error {
 func (r *Response) processYencHeader(line []byte) {
 	var err error
 	if bytes.HasPrefix(line, []byte("=ybegin ")) {
+		if r.hasBegin {
+			r.rejectSink("a second =ybegin in one response")
+		}
 		r.hasBegin = true
 		line = line[len("=ybegin"):]
 		r.Metadata.FileSize, _ = extractInt(line, []byte(" size="))
@@ -558,6 +622,9 @@ func (r *Response) processYencHeader(line []byte) {
 		r.Metadata.TotalParts, _ = extractInt(line, []byte(" total="))
 	} else if bytes.HasPrefix(line, []byte("=ypart ")) {
 		// =ypart signals start of body data in multi-part files
+		if r.hasPart {
+			r.rejectSink("a second =ypart in one response")
+		}
 		r.hasPart = true
 		r.body = true
 		line = line[len("=ypart"):]
@@ -570,6 +637,7 @@ func (r *Response) processYencHeader(line []byte) {
 		}
 		if end, err := extractInt(line, []byte(" end=")); err == nil && end >= begin {
 			r.Metadata.PartSize = end - r.Metadata.Offset
+			r.partValid = begin >= 1
 		}
 	} else if bytes.HasPrefix(line, []byte("=yend ")) {
 		r.hasEnd = true

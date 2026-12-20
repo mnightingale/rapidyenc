@@ -31,6 +31,19 @@ type Decoder struct {
 type pendingRequest struct {
 	request any
 	sink    io.WriterAt // written at the offset the headers declare
+	sinkEnd int64       // nothing is written at or past this position when above 0
+}
+
+// ExpectOption configures a request recorded with Expect.
+type ExpectOption func(p *pendingRequest)
+
+// WithSinkEnd bounds the sink to end bytes, the size of the file an io.WriterAt is
+// writing, so a header cannot direct writes past it. A body whose =ypart range ends
+// past end is not written at all, and no write reaches end or beyond.
+func WithSinkEnd(end int64) ExpectOption {
+	return func(p *pendingRequest) {
+		p.sinkEnd = end
+	}
 }
 
 // decodeScratch returns a reusable buffer of exactly n bytes to decode into.
@@ -91,10 +104,18 @@ func WithDataFunc(dataFunc func() []byte) DecoderOption {
 // mid-article, so the body is discarded and the failure reported as
 // Response.SinkFailed and Response.SinkError once the response completes.
 //
+// A body is not written when the headers give it no safe place in the sink: an
+// =ypart without a valid range, a range that ends past WithSinkEnd, or a second body
+// in the same response. That is reported as a failed write, with a SinkError that
+// wraps ErrNotPlaced.
+//
 // uuencoded responses carry no offset for a part to be placed at, so a sink is
 // ignored for those and Response.Data is populated as usual.
-func (d *Decoder) Expect(request any, sink io.WriterAt) {
+func (d *Decoder) Expect(request any, sink io.WriterAt, opts ...ExpectOption) {
 	pending := pendingRequest{request: request, sink: sink}
+	for _, opt := range opts {
+		opt(&pending)
+	}
 
 	d.mu.Lock()
 	d.pending = append(d.pending, pending)
@@ -175,6 +196,9 @@ var (
 	// The body is discarded and the response is read to its end, so the next
 	// response can still be decoded.
 	ErrBodyTooLarge = fmt.Errorf("body too large: %w", ErrDataCorruption)
+	// ErrNotPlaced is wrapped by Response.SinkError when the headers give a body no
+	// safe place in the sink, so none of it was written.
+	ErrNotPlaced = errors.New("body has no safe place in the sink")
 	// ErrNotSequential is wrapped by Response.SinkError when a sink made by
 	// Sequential is given a body that does not start at 0 and run in order.
 	ErrNotSequential = errors.New("sequential sink written out of order")
@@ -195,6 +219,7 @@ func (d *Decoder) Next() (*Response, error) {
 		d.inFlight = &pending
 		response.Request = pending.request
 		response.sink = pending.sink
+		response.sinkEnd = pending.sinkEnd
 	}
 	d.mu.Unlock()
 
