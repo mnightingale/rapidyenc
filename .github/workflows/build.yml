@@ -23,7 +23,7 @@ jobs:
         run: make
 
       - name: Upload static library
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: librapidyenc_darwin
           path: librapidyenc_darwin.a
@@ -56,7 +56,7 @@ jobs:
         run: mingw32-make.exe
 
       - name: Upload shared library
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: librapidyenc_windows_amd64
           path: librapidyenc_windows_amd64.a
@@ -94,7 +94,7 @@ jobs:
         run: make ${{ matrix.platform }}
 
       - name: Upload static library
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.library }}
           path: ${{ matrix.library }}
