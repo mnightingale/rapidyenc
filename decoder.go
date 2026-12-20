@@ -17,9 +17,10 @@ type Decoder struct {
 	// Guards the request queue, which is the only state a second goroutine
 	// touches: a sender calling Expect, a monitor calling Pending, a supervisor
 	// calling ClearExpected. It is not held across decoding.
-	mu       sync.Mutex
-	pending  []pendingRequest // requests sent, responses not yet decoded
-	inFlight *pendingRequest  // request whose response is being decoded now
+	mu          sync.Mutex
+	pending     []pendingRequest // requests sent, responses not yet decoded
+	inFlight    any              // request whose response is being decoded now
+	hasInFlight bool             // inFlight is set; a request may itself be nil
 }
 
 // A request that has been sent and whose response has not been decoded yet.
@@ -35,15 +36,15 @@ type pendingRequest struct {
 }
 
 // ExpectOption configures a request recorded with Expect.
-type ExpectOption func(p *pendingRequest)
+type ExpectOption struct {
+	sinkEnd int64
+}
 
 // WithSinkEnd bounds the sink to end bytes, the size of the file an io.WriterAt is
 // writing, so a header cannot direct writes past it. A body whose =ypart range ends
 // past end is not written at all, and no write reaches end or beyond.
 func WithSinkEnd(end int64) ExpectOption {
-	return func(p *pendingRequest) {
-		p.sinkEnd = end
-	}
+	return ExpectOption{sinkEnd: end}
 }
 
 // decodeScratch returns a reusable buffer of exactly n bytes to decode into.
@@ -114,7 +115,9 @@ func WithDataFunc(dataFunc func() []byte) DecoderOption {
 func (d *Decoder) Expect(request any, sink io.WriterAt, opts ...ExpectOption) {
 	pending := pendingRequest{request: request, sink: sink}
 	for _, opt := range opts {
-		opt(&pending)
+		if opt.sinkEnd != 0 {
+			pending.sinkEnd = opt.sinkEnd
+		}
 	}
 
 	d.mu.Lock()
@@ -149,7 +152,8 @@ func (s *sequential) WriteAt(p []byte, off int64) (int, error) {
 // paired with.
 func (d *Decoder) ClearExpected() {
 	d.mu.Lock()
-	d.pending = nil
+	clear(d.pending)
+	d.pending = d.pending[:0]
 	d.mu.Unlock()
 }
 
@@ -161,7 +165,7 @@ func (d *Decoder) Expected() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if d.inFlight != nil {
+	if d.hasInFlight {
 		return len(d.pending) + 1
 	}
 
@@ -177,8 +181,8 @@ func (d *Decoder) Pending() []any {
 	defer d.mu.Unlock()
 
 	requests := make([]any, 0, len(d.pending)+1)
-	if d.inFlight != nil {
-		requests = append(requests, d.inFlight.request)
+	if d.hasInFlight {
+		requests = append(requests, d.inFlight)
 	}
 	for _, pending := range d.pending {
 		requests = append(requests, pending.request)
@@ -204,28 +208,37 @@ var (
 	ErrNotSequential = errors.New("sequential sink written out of order")
 )
 
-// Next reads from r until a complete response is decoded.
-// If r is a net.Conn, the caller is responsible for settings deadlines.
-func (d *Decoder) Next() (*Response, error) {
-	response := &Response{}
-
-	// Responses come back in the order the requests went out, so the oldest
-	// unanswered request belongs to this one
+// pair gives response the oldest unanswered request. Responses come back in the
+// order the requests went out, so that request is the one it answers.
+func (d *Decoder) pair(response *Response) {
 	d.mu.Lock()
 	if len(d.pending) > 0 {
 		pending := d.pending[0]
-		d.pending[0] = pendingRequest{} // the backing array outlives the entry
-		d.pending = d.pending[1:]
-		d.inFlight = &pending
+		// Shifted down so the backing array is reused; the queue is only as
+		// deep as the pipeline
+		n := copy(d.pending, d.pending[1:])
+		d.pending[n] = pendingRequest{} // the backing array outlives the entry
+		d.pending = d.pending[:n]
+		d.inFlight = pending.request
+		d.hasInFlight = true
 		response.Request = pending.request
 		response.sink = pending.sink
 		response.sinkEnd = pending.sinkEnd
 	}
 	d.mu.Unlock()
+}
+
+// Next reads from r until a complete response is decoded.
+// If r is a net.Conn, the caller is responsible for settings deadlines.
+func (d *Decoder) Next() (*Response, error) {
+	response := &Response{}
+
+	d.pair(response)
 
 	defer func() {
 		d.mu.Lock()
 		d.inFlight = nil
+		d.hasInFlight = false
 		d.mu.Unlock()
 	}()
 

@@ -579,3 +579,20 @@ func TestSequentialSinkRejectsLaterPart(t *testing.T) {
 	require.Zero(t, out.Len())
 	requireFollowUp(t, dec)
 }
+
+// The queue is touched for every request, so it must not allocate once it has
+// grown to the pipeline's depth.
+func TestExpectQueueDoesNotAllocate(t *testing.T) {
+	dec := NewDecoder(strings.NewReader(""))
+	var sink recordingWriterAt
+	for i := range 4 {
+		dec.Expect(i, &sink)
+	}
+
+	allocs := testing.AllocsPerRun(1000, func() {
+		dec.Expect(1, &sink, WithSinkEnd(1000))
+		var response Response
+		dec.pair(&response)
+	})
+	require.Zero(t, allocs)
+}
