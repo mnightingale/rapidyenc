@@ -17,18 +17,29 @@ var (
 )
 
 func init() {
-	if archsimd.X86.AVX2() {
+	// As in the C++ dispatch, AVX-512 CPUs without VBMI2 keep the AVX2 level:
+	// there is no separate AVX3 decoder.
+	switch {
+	case archsimd.X86.AVX512() && archsimd.X86.AVX512VBMI2():
+		initAVX2()
+		decodeBlocks = decodeSIMDAVX2[isaVBMI2]
+		decodeIncremental = decodeSIMDIncremental
+		decoderKernel = "VBMI2"
+	case archsimd.X86.AVX2():
+		initCompactLUT()
 		initAVX2()
 		decodeBlocks = decodeSIMDAVX2[isaAVX2]
-		decodeIncremental = decodeAVX2
+		decodeIncremental = decodeSIMDIncremental
 		decoderKernel = "AVX2"
-	} else {
+	default:
 		decodeIncremental = decodeGeneric
 		decoderKernel = "generic"
 	}
 }
 
-func decodeAVX2(dest, src []byte, state State) (nSrc int, decoded []byte, pState State, end End, err error) {
+// decodeSIMDIncremental runs decodeBlocks, the AVX2 kernel at whichever ISA
+// level init chose, through decodeSIMD.
+func decodeSIMDIncremental(dest, src []byte, state State) (nSrc int, decoded []byte, pState State, end End, err error) {
 	return decodeSIMD(64, dest, src, state, decodeBlocks)
 }
 
@@ -45,6 +56,11 @@ const (
 // isaAVX2 selects the AVX2 level of decodeSIMDAVX2.
 type isaAVX2 [isaLevelAVX2]byte
 
+// isaVBMI2 selects the VBMI2 level of decodeSIMDAVX2: AVX-512 F/CD/BW/DQ/VL
+// and VBMI2, still on 256-bit vectors. It turns on the C++ branches for both
+// use_isa >= ISA_LEVEL_AVX3 and use_isa >= ISA_LEVEL_VBMI2.
+type isaVBMI2 [isaLevelVBMI2]byte
+
 // isa lists the levels decodeSIMDAVX2 can be compiled for. Each member is a
 // byte array whose length is its level, so no two members share an underlying
 // type. Go compiles one copy of a generic function per underlying type (GC
@@ -56,8 +72,13 @@ type isaAVX2 [isaLevelAVX2]byte
 // underlying type, such as struct{}, would share one kernel, and so would a
 // level read through a method on the type parameter: both go through a runtime
 // dictionary instead of folding.
+//
+// There is no member for isaLevelAVX3, as there is no AVX3 decoder in the C++
+// dispatch. The kernel's AVX3 branches therefore only run at the VBMI2 level,
+// and where the C++ has a separate AVX3-without-VBMI2 form, only the VBMI2
+// form is ported.
 type isa interface {
-	isaAVX2
+	isaAVX2 | isaVBMI2
 }
 
 // useISA reports the level L stands for. The compiler folds it to a constant
@@ -76,12 +97,12 @@ var (
 	permuteA, permuteB                                              archsimd.Int8x32
 	permuteBitMask                                                  archsimd.Uint8x32
 	broadcastFF                                                     archsimd.Uint8x32
+	broadcastNeg64                                                  archsimd.Int8x32
 )
 
-// initAVX2 builds the tables and vector constants used by the AVX2 kernel.
-// Only call it when AVX2 is available: constructing the vectors below emits
-// VEX-encoded instructions that fault on pre-AVX CPUs.
-func initAVX2() {
+// initCompactLUT builds the shuffle table the AVX2 level compacts with. The
+// VBMI2 level compresses with VPCOMPRESSB instead and doesn't need it.
+func initCompactLUT() {
 	const tableSize = 16
 	for i := range compactLUT {
 		k := i
@@ -97,6 +118,12 @@ func initAVX2() {
 			compactLUT[i][p] = 0x80
 		}
 	}
+}
+
+// initAVX2 builds the vector constants used by the AVX2 kernel at every ISA
+// level. Only call it when AVX2 is available: constructing the vectors below
+// emits VEX-encoded instructions that fault on pre-AVX CPUs.
+func initAVX2() {
 
 	broadcastEscapeFirst = archsimd.LoadInt8x32([]int8{
 		-42 - 64, -42, -42, -42, -42, -42, -42, -42, -42, -42, -42, -42, -42, -42, -42, -42,
@@ -143,13 +170,32 @@ func initAVX2() {
 	broadcastY = archsimd.BroadcastInt8x32('y')
 	broadcastNeg106 = archsimd.BroadcastInt8x32(-42 - 64)
 	broadcastFF = archsimd.BroadcastUint8x32(0xff)
+	broadcastNeg64 = archsimd.BroadcastInt8x32(-64)
 }
 
 // decodeSIMDAVX2 is the port of the C++ do_decode_avx2. The ISA level L is
 // fixed when the code compiles; see isa.
+//
+// At the VBMI2 level the C++ branches on use_isa >= ISA_LEVEL_AVX3 and
+// use_isa >= ISA_LEVEL_VBMI2 are taken, each marked below with its C++
+// condition. The C++ AVX3 branches also switch the end-detection compares to
+// mask registers (useAVX3MaskCmp). archsimd's Mask8x32 stands for both a
+// compare vector and a mask register, so where the C++ only differs in which
+// of the two it compares into, one Go expression serves both levels.
 func decodeSIMDAVX2[L isa](dest, src []byte, escFirst uint64, nextMask uint16) (int, int, uint64, uint16) {
 	if len(dest) < len(src) {
 		panic("slice y is shorter than slice x")
+	}
+
+	avx3 := useISA[L]() >= isaLevelAVX3   // use_isa >= ISA_LEVEL_AVX3
+	vbmi2 := useISA[L]() >= isaLevelVBMI2 // use_isa >= ISA_LEVEL_VBMI2
+
+	// The compiler only fuses archsimd's emulated Merge and Masked forms into
+	// AVX-512 masked instructions in code it knows runs on AVX-512. A check of
+	// the CPU feature tells it so for everything after; at the AVX2 level vbmi2
+	// is a constant false and the check is compiled out.
+	if vbmi2 && !archsimd.X86.AVX512VBMI2() {
+		panic("rapidyenc: VBMI2 decode kernel called on a CPU without AVX-512 VBMI2")
 	}
 
 	consumed := 0
@@ -214,11 +260,18 @@ func decodeSIMDAVX2[L isa](dest, src []byte, escFirst uint64, nextMask uint16) (
 		cmpB := oDataB.Equal(specialLut.PermuteOrZeroGrouped(oDataB.AsUint8x32().Min(broadcastDOT.AsUint8x32()).AsInt8x32()))
 		mask := uint64(cmpB.ToBits())<<32 | uint64(cmpA.ToBits())
 
+		var dataA, dataB archsimd.Int8x32
+		if avx3 { // use_isa >= ISA_LEVEL_AVX3
+			dataA = oDataA.Add(yencOffset)
+		}
+
 		if mask == 0 {
-			oDataA = oDataA.Add(yencOffset)
-			oDataB = oDataB.Add(broadcastNeg42)
-			oDataA.AsUint8x32().StoreArray((*[32]uint8)(d))
-			oDataB.AsUint8x32().StoreArray((*[32]uint8)(unsafe.Add(d, 32)))
+			if !avx3 { // use_isa < ISA_LEVEL_AVX3
+				dataA = oDataA.Add(yencOffset)
+			}
+			dataB = oDataB.Add(broadcastNeg42)
+			dataA.AsUint8x32().StoreArray((*[32]uint8)(d))
+			dataB.AsUint8x32().StoreArray((*[32]uint8)(unsafe.Add(d, 32)))
 			produced += 64
 			escFirst = 0
 			yencOffset = broadcastNeg42
@@ -229,6 +282,8 @@ func decodeSIMDAVX2[L isa](dest, src []byte, escFirst uint64, nextMask uint16) (
 
 			var match2EqA archsimd.Mask8x32
 			var match2EqB archsimd.Mask8x32
+			var match0CrA archsimd.Mask8x32
+			var match0CrB archsimd.Mask8x32
 			var match2CrXDtA archsimd.Mask8x32
 			var match2CrXDtB archsimd.Mask8x32
 			var partialKillDotFound uint32
@@ -245,8 +300,17 @@ func decodeSIMDAVX2[L isa](dest, src []byte, escFirst uint64, nextMask uint16) (
 				}
 				if isRaw {
 					// find patterns of \r_.
-					match2CrXDtA = oDataA.Equal(broadcastCR).And(tmpData2A.Equal(broadcastDOT))
-					match2CrXDtB = oDataB.Equal(broadcastCR).And(tmpData2B.Equal(broadcastDOT))
+					// The C++ keeps match0Cr only with mask registers; the AVX2
+					// form recomputes it below to avoid register spills.
+					if avx3 { // useAVX3MaskCmp: keep match0Cr for match1Nl
+						match0CrA = oDataA.Equal(broadcastCR)
+						match0CrB = oDataB.Equal(broadcastCR)
+						match2CrXDtA = match0CrA.And(tmpData2A.Equal(broadcastDOT))
+						match2CrXDtB = match0CrB.And(tmpData2B.Equal(broadcastDOT))
+					} else {
+						match2CrXDtA = oDataA.Equal(broadcastCR).And(tmpData2A.Equal(broadcastDOT))
+						match2CrXDtB = oDataB.Equal(broadcastCR).And(tmpData2B.Equal(broadcastDOT))
+					}
 					partialKillDotFound = match2CrXDtA.Or(match2CrXDtB).ToBits()
 				}
 
@@ -255,15 +319,24 @@ func decodeSIMDAVX2[L isa](dest, src []byte, escFirst uint64, nextMask uint16) (
 
 				if isRaw && partialKillDotFound > 0 {
 					// merge matches for \r\n.
-					match1LfA := broadcastLF.Equal(archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(s, 1))).AsInt8x32())
-					match1LfB := broadcastLF.Equal(archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(s, 33))).AsInt8x32())
-					// force re-computing these to avoid register spills elsewhere
-					match1NlA = match1LfA.And(broadcastCR.Equal(oDataA))
-					match1NlB = match1LfB.And(broadcastCR.Equal(oDataB))
+					if avx3 { // useAVX3MaskCmp
+						match1NlA = match0CrA.And(broadcastLF.Equal(archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(s, 1))).AsInt8x32()))
+						match1NlB = match0CrB.And(broadcastLF.Equal(archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(s, 33))).AsInt8x32()))
+					} else {
+						match1LfA := broadcastLF.Equal(archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(s, 1))).AsInt8x32())
+						match1LfB := broadcastLF.Equal(archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(s, 33))).AsInt8x32())
+						// force re-computing these to avoid register spills elsewhere
+						match1NlA = match1LfA.And(broadcastCR.Equal(oDataA))
+						match1NlB = match1LfB.And(broadcastCR.Equal(oDataB))
+					}
 					match2NlDotA := match2CrXDtA.And(match1NlA)
 					match2NlDotB := match2CrXDtB.And(match1NlB)
 
 					if searchEnd {
+						// The C++ AVX3 branch builds tmpData4A from the
+						// registers with _mm256_alignr_epi32(oDataB, oDataA, 1).
+						// archsimd has no VALIGND, and its nearest, VPERMI2D,
+						// needs an index vector, so both levels load it.
 						tmpData4A := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(s, 4))).AsInt8x32()
 						tmpData4B := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(s, 36))).AsInt8x32()
 						// match instances of \r\n.\r\n and \r\n.=y
@@ -277,9 +350,23 @@ func decodeSIMDAVX2[L isa](dest, src []byte, escFirst uint64, nextMask uint16) (
 						match4EqYBw := tmpData4B.AsInt16x16().Equal(broadcastEQY) // =y
 
 						var matchEnd uint32
-						{
-							match3EqYA := match2EqA.And(broadcastY.Equal(match3A))
-							match3EqYB := match2EqB.And(broadcastY.Equal(match3B))
+						match3EqYA := match2EqA.And(broadcastY.Equal(match3A))
+						match3EqYB := match2EqB.And(broadcastY.Equal(match3B))
+						if avx3 { // useAVX3MaskCmp
+							// use_isa >= ISA_LEVEL_VBMI2: merge the =y matches
+							// with VPSHRDW, (match4EqY << 8) | (match3EqY >> 8).
+							// The C++ AVX3-only blend isn't ported; see isa.
+							match34EqYA := match3EqYA.ToInt8x32().AsInt16x16().ShiftAllRightConcatMod16(match4EqYAw.ToInt16x16(), 8).AsInt8x32()
+							match34EqYB := match3EqYB.ToInt8x32().AsInt16x16().ShiftAllRightConcatMod16(match4EqYBw.ToInt16x16(), 8).AsInt8x32()
+							// merge \r\n and =y matches for tmpData4:
+							// _mm256_ternarylogic_epi32(match34EqY, match3Cr,
+							// match4Lf, 0xF8) is (match3Cr & match4Lf) | match34EqY
+							match4EndA := match34EqYA.Or(match3CrA.ToInt8x32().And(match4LfA.ToInt8x32()))
+							match4EndB := match34EqYB.Or(match3CrB.ToInt8x32().And(match4LfB.ToInt8x32()))
+							// merge with \r\n. and combine
+							matchEnd = match2NlDotA.And(match4EndA.ToMask()).Or(match3EqYA.And(match1NlA)).
+								Or(match2NlDotB.And(match4EndB.ToMask()).Or(match3EqYB.And(match1NlB))).ToBits()
+						} else {
 							match4EqYA := match4EqYAw.ToInt16x16().ShiftAllLeft(8).AsInt8x32().ToMask()
 							match4EqYB := match4EqYBw.ToInt16x16().ShiftAllLeft(8).AsInt8x32().ToMask()
 							// merge \r\n and =y matches for tmpData4
@@ -312,9 +399,11 @@ func decodeSIMDAVX2[L isa](dest, src []byte, escFirst uint64, nextMask uint16) (
 							break
 						}
 					}
-					{
-						mask |= uint64(match2NlDotA.ToBits()) << 2
-						mask |= uint64(match2NlDotB.ToBits()) << 34
+					mask |= uint64(match2NlDotA.ToBits()) << 2
+					mask |= uint64(match2NlDotB.ToBits()) << 34
+					if avx3 { // useAVX3MaskCmp
+						minMask = broadcastDOT.Masked(archsimd.Mask8x32FromBits(^(match2NlDotB.ToBits() >> 30)))
+					} else {
 						var zeroU8x16 archsimd.Uint8x16
 						hiLane := match2NlDotB.ToInt8x32().GetHi().AsUint8x16()
 						shifted := zeroU8x16.ConcatShiftBytesRight(hiLane, 14)
@@ -363,28 +452,38 @@ func decodeSIMDAVX2[L isa](dest, src []byte, escFirst uint64, nextMask uint16) (
 				}
 			}
 
+			if avx3 { // use_isa >= ISA_LEVEL_AVX3
+				dataB = oDataB.Add(broadcastNeg42)
+			}
+
 			maskEqShift1 := (maskEq << 1) + escFirst
 			if mask&maskEqShift1 != 0 {
 				maskEq = fixEqMask(maskEq, maskEqShift1)
-				nextEscFirst := maskEq >> 63
+				mask &^= escFirst
+				escFirst = maskEq >> 63
 				// next, eliminate anything following a `=` from the special char mask; this eliminates cases of `=\r` so that they aren't removed
-				maskEq = (maskEq << 1) | escFirst
-				mask &= ^maskEq
-				escFirst = nextEscFirst
+				maskEq <<= 1
+				mask &^= maskEq
 
 				// unescape chars following `=`
-				{
+				if avx3 { // use_isa >= ISA_LEVEL_AVX3: masked add of -64
+					dataA = dataA.Add(broadcastNeg64).Merge(dataA, archsimd.Mask8x32FromBits(uint32(maskEq)))
+					dataB = dataB.Add(broadcastNeg64).Merge(dataB, archsimd.Mask8x32FromBits(uint32(maskEq>>32)))
+				} else {
 					// convert maskEq into vector form (i.e. reverse pmovmskb)
 					vMaskEqBytes := archsimd.BroadcastUint64x4(maskEq).AsUint8x32()
 					vMaskEqA := vMaskEqBytes.PermuteOrZeroGrouped(permuteA).And(permuteBitMask).AsInt8x32().ToMask()
 					vMaskEqB := vMaskEqBytes.PermuteOrZeroGrouped(permuteB).And(permuteBitMask).AsInt8x32().ToMask()
-					oDataA = oDataA.Add(broadcastNeg106.Merge(yencOffset, vMaskEqA))
-					oDataB = oDataB.Add(broadcastNeg106.Merge(broadcastNeg42, vMaskEqB))
+					dataA = oDataA.Add(broadcastNeg106.Merge(yencOffset, vMaskEqA))
+					dataB = oDataB.Add(broadcastNeg106.Merge(broadcastNeg42, vMaskEqB))
 				}
 			} else {
 				escFirst = maskEq >> 63
 
-				{
+				if avx3 { // use_isa >= ISA_LEVEL_AVX3: masked add of -64
+					dataA = dataA.Add(broadcastNeg64).Merge(dataA, archsimd.Mask8x32FromBits(uint32(maskEq<<1)))
+					dataB = dataB.Add(broadcastNeg64).Merge(dataB, archsimd.Mask8x32FromBits(uint32(maskEq>>31)))
+				} else {
 					vecA := broadcastNeg106.Merge(
 						yencOffset,
 						cmpEqA.ToInt8x32().AsUint8x32().ConcatShiftBytesRightGrouped(
@@ -396,36 +495,48 @@ func decodeSIMDAVX2[L isa](dest, src []byte, escFirst uint64, nextMask uint16) (
 						broadcastNeg42,
 						broadcastEQ.Equal(archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(s, 31))).AsInt8x32()),
 					)
-					oDataA = oDataA.Add(vecA)
-					oDataB = oDataB.Add(vecB)
+					dataA = oDataA.Add(vecA)
+					dataB = oDataB.Add(vecB)
 				}
 			}
 
-			if escFirst > 0 {
+			// subtract 64 from first element if escFirst == 1
+			if avx3 { // use_isa >= ISA_LEVEL_AVX3
+				yencOffset = broadcastNeg42.Add(broadcastNeg64).Merge(broadcastNeg42, archsimd.Mask8x32FromBits(uint32(escFirst)))
+			} else if escFirst > 0 {
 				yencOffset = broadcastEscapeFirst
 			} else {
 				yencOffset = broadcastNeg42
 			}
 
-			{
+			// all that's left is to 'compress' the data (skip over masked chars)
+			if vbmi2 { // use_isa >= ISA_LEVEL_VBMI2
+				// COMPRESS_STORE as the C++ defines it outside Intel tuning:
+				// the register form of VPCOMPRESSB and a full store, avoiding
+				// the store form that is microcoded on Zen 4
+				dataA.Compress(archsimd.Mask8x32FromBits(^uint32(mask))).AsUint8x32().StoreArray((*[32]uint8)(d))
+				destB := unsafe.Add(d, 32-bits.OnesCount32(uint32(mask)))
+				dataB.Compress(archsimd.Mask8x32FromBits(^uint32(mask >> 32))).AsUint8x32().StoreArray((*[32]uint8)(destB))
+				produced += 64 - bits.OnesCount64(mask)
+			} else {
 				// lookup compress masks and shuffle
-				oDataA = oDataA.PermuteOrZeroGrouped(new(archsimd.Uint8x32).
+				dataA = dataA.PermuteOrZeroGrouped(new(archsimd.Uint8x32).
 					SetLo(archsimd.LoadUint8x16Array(&compactLUT[mask&0x7fff])).
 					SetHi(archsimd.LoadUint8x16Array(&compactLUT[(mask>>16)&0x7fff])).
 					AsInt8x32())
 				// Store lower 128 bits
-				oDataA.GetLo().AsUint8x16().StoreArray((*[16]uint8)(d))
+				dataA.GetLo().AsUint8x16().StoreArray((*[16]uint8)(d))
 				// Store upper 128 bits
-				oDataA.GetHi().AsUint8x16().StoreArray((*[16]uint8)(unsafe.Add(d, 16-bits.OnesCount64(mask&0xffff))))
+				dataA.GetHi().AsUint8x16().StoreArray((*[16]uint8)(unsafe.Add(d, 16-bits.OnesCount64(mask&0xffff))))
 
-				oDataB = oDataB.PermuteOrZeroGrouped(new(archsimd.Uint8x32).
+				dataB = dataB.PermuteOrZeroGrouped(new(archsimd.Uint8x32).
 					SetLo(archsimd.LoadUint8x16Array(&compactLUT[(mask>>32)&0x7fff])).
 					SetHi(archsimd.LoadUint8x16Array(&compactLUT[(mask>>48)&0x7fff])).
 					AsInt8x32())
 				// Store lower 128 bits
-				oDataB.GetLo().AsUint8x16().StoreArray((*[16]uint8)(unsafe.Add(d, 32-bits.OnesCount64(mask&0xffffffff))))
+				dataB.GetLo().AsUint8x16().StoreArray((*[16]uint8)(unsafe.Add(d, 32-bits.OnesCount64(mask&0xffffffff))))
 				// Store upper 128 bits
-				oDataB.GetHi().AsUint8x16().StoreArray((*[16]uint8)(unsafe.Add(d, 48-bits.OnesCount64(mask&0xffffffffffff))))
+				dataB.GetHi().AsUint8x16().StoreArray((*[16]uint8)(unsafe.Add(d, 48-bits.OnesCount64(mask&0xffffffffffff))))
 				produced += 64 - bits.OnesCount64(mask)
 			}
 		}

@@ -73,9 +73,8 @@ jobs:
       # Go's async preemption signals crash the runtime under SDE's binary
       # instrumentation; the tests don't need them.
       GODEBUG: asyncpreemptoff=1
-      # The kernel the emulated CPU must select. Set to VBMI2 once the VBMI2
-      # decode kernel lands.
-      RAPIDYENC_WANT_DECODE_KERNEL: AVX2
+      # The kernel the emulated CPU must select.
+      RAPIDYENC_WANT_DECODE_KERNEL: VBMI2
 
     steps:
       - name: Checkout code
