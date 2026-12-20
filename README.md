@@ -22,9 +22,12 @@ Both the encoder and decoder are ported from the reference implementations:
 
 | Platform          | Kernel                          |
 |-------------------|---------------------------------|
-| `amd64` with AVX2 | AVX2                            |
+| `amd64` with AVX2 | AVX2 (see below for decoding)   |
 | `arm64`           | NEON                            |
 | anything else     | generic scalar, and much slower |
+
+On amd64 with AVX2, AVX-512 and VBMI2, the decoder selects `VBMI2` and
+the encoder continues to use AVX2.
 
 Requires Go 1.27, built with:
 

@@ -18,6 +18,11 @@ func init() {
 		initAVX2()
 		decodeIncremental = decodeAVX2
 		decoderKernel = "AVX2"
+		// Keep initAVX2 above: the encoder also uses broadcastEQ.
+		if archsimd.X86.AVX512() && archsimd.X86.AVX512VBMI2() {
+			decodeIncremental = decodeVBMI2
+			decoderKernel = "VBMI2"
+		}
 	} else {
 		decodeIncremental = decodeGeneric
 		decoderKernel = "generic"
