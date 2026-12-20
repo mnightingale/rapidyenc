@@ -2,6 +2,7 @@ package rapidyenc
 
 import (
 	"errors"
+	"fmt"
 	"io"
 )
 
@@ -51,6 +52,10 @@ var (
 	ErrDataMissing    = errors.New("no binary data")
 	ErrDataCorruption = errors.New("data corruption detected") // io.EOF or ".\r\n" reached before =yend
 	ErrCrcMismatch    = errors.New("crc32 mismatch")
+	// ErrBodyTooLarge is returned, wrapped, for a yEnc body larger than 10 MiB.
+	// The body is discarded and the response is read to its end, so the next
+	// response can still be decoded.
+	ErrBodyTooLarge = fmt.Errorf("body too large: %w", ErrDataCorruption)
 )
 
 // Next reads from r until a complete response is decoded.

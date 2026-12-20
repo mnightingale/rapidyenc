@@ -187,7 +187,7 @@ done:
 		case '\r':
 			if src[pos+1] == '\n' {
 				state = StateCRLF
-				return pos, dest[:write], state, EndNone, nil
+				return length, dest[:write], state, EndNone, nil
 			}
 			fallthrough
 		case '\n':

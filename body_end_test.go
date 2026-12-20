@@ -1,0 +1,114 @@
+package rapidyenc
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+// chunkReader returns its parts one Read at a time.
+type chunkReader struct{ parts [][]byte }
+
+func (r *chunkReader) Read(p []byte) (int, error) {
+	for len(r.parts) > 0 && len(r.parts[0]) == 0 {
+		r.parts = r.parts[1:]
+	}
+	if len(r.parts) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.parts[0])
+	r.parts[0] = r.parts[0][n:]
+	return n, nil
+}
+
+// followUp is a second response that must decode after the first one.
+var followUp = "222 0 <b@x>\r\n=ybegin line=128 size=200 name=y\r\n" +
+	strings.Repeat("\x8e", 128) + "\r\n" + strings.Repeat("\x8e", 72) + "\r\n=yend size=200\r\n.\r\n"
+
+func requireFollowUp(t *testing.T, dec *Decoder, msgAndArgs ...any) {
+	t.Helper()
+	resp, err := dec.Next()
+	require.NoError(t, err, msgAndArgs...)
+	require.Equal(t, bytes.Repeat([]byte("d"), 200), resp.Data, msgAndArgs...)
+}
+
+// yencArticle returns a response whose body has size bytes of 'a' in
+// 128-byte lines under a header that declares size=3, followed by trailer.
+func yencArticle(size int, trailer string) string {
+	var b strings.Builder
+	b.WriteString("222 0 <c@x>\r\n=ybegin line=128 size=3 name=z\r\n")
+	for left := size; left > 0; left -= 128 {
+		b.WriteString(strings.Repeat("\x8b", min(left, 128)) + "\r\n")
+	}
+	b.WriteString(trailer)
+	return b.String()
+}
+
+func TestSplitReadsBodyEnd(t *testing.T) {
+	// "..\x8c\x8d" is a dot-stuffed line: it decodes to 0x04, 'b', 'c'.
+	const body = "=ybegin line=128 size=3 name=x\r\n..\x8c\x8d\r\n"
+	cases := []struct {
+		name, article string
+		wantErr       error
+	}{
+		{"with yend", "222 0 <a@x>\r\n" + body + "=yend size=3\r\n.\r\n", nil},
+		{"without yend", "222 0 <a@x>\r\n" + body + ".\r\n", ErrDataCorruption},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(tc.article + followUp)
+			decodeParts := func(desc string, parts ...[]byte) {
+				dec := NewDecoder(&chunkReader{parts: parts})
+				resp, err := dec.Next()
+				if tc.wantErr == nil {
+					require.NoError(t, err, desc)
+				} else {
+					require.ErrorIs(t, err, tc.wantErr, desc)
+				}
+				require.Equal(t, []byte{0x04, 'b', 'c'}, resp.Data, desc)
+				requireFollowUp(t, dec, desc)
+			}
+			decodeParts("one read", raw)
+			for i := 1; i < len(raw); i++ {
+				decodeParts(fmt.Sprintf("split after %d", i), raw[:i], raw[i:])
+			}
+			for i := 1; i < len(tc.article); i++ {
+				for j := i + 1; j <= len(tc.article)+4; j++ {
+					decodeParts(fmt.Sprintf("split after %d and %d", i, j), raw[:i], raw[i:j], raw[j:])
+				}
+			}
+		})
+	}
+}
+
+// TestBodyLargerThanDeclared decodes bodies that outgrow the Data buffer
+// sized from size=3, so the input is split into chunks near the body's end.
+func TestBodyLargerThanDeclared(t *testing.T) {
+	for _, trailer := range []string{".\r\n", "=yend size=3\r\n.\r\n"} {
+		for size := 960; size <= 1100; size++ {
+			t.Run(fmt.Sprintf("%q/%d", trailer, size), func(t *testing.T) {
+				dec := NewDecoder(strings.NewReader(yencArticle(size, trailer) + followUp))
+				resp, err := dec.Next()
+				require.ErrorIs(t, err, ErrDataCorruption)
+				require.Equal(t, bytes.Repeat([]byte("a"), size), resp.Data)
+				requireFollowUp(t, dec)
+			})
+		}
+	}
+}
+
+func TestBodyLargerThanMaxPartSize(t *testing.T) {
+	size := yencMaxPartSize + 1000
+	dec := NewDecoder(strings.NewReader(yencArticle(size, "=yend size=3\r\n.\r\n") + followUp))
+	resp, err := dec.Next()
+	require.ErrorIs(t, err, ErrBodyTooLarge)
+	require.ErrorIs(t, err, ErrDataCorruption)
+	require.Empty(t, resp.Data)
+	require.LessOrEqual(t, cap(resp.Data), yencMaxPartSize)
+	require.Zero(t, resp.Metadata.BytesProduced)
+	requireFollowUp(t, dec)
+}
