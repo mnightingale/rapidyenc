@@ -57,7 +57,7 @@ func (r *Response) metaError() error {
 			return fmt.Errorf("[rapidyenc] end of article without finding \"=ybegin\" header: %w", ErrDataMissing)
 		}
 		if r.oversized {
-			return fmt.Errorf("[rapidyenc] body larger than %d bytes discarded: %w", yencMaxPartSize, ErrDataCorruption)
+			return fmt.Errorf("[rapidyenc] body larger than %d bytes discarded: %w", yencMaxPartSize, ErrBodyTooLarge)
 		}
 		if !r.hasEnd {
 			return fmt.Errorf("[rapidyenc] end of article without finding \"=yend\" trailer: %w", ErrDataCorruption)

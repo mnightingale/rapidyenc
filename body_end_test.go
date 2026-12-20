@@ -105,6 +105,7 @@ func TestBodyLargerThanMaxPartSize(t *testing.T) {
 	size := yencMaxPartSize + 1000
 	dec := NewDecoder(strings.NewReader(yencArticle(size, "=yend size=3\r\n.\r\n") + followUp))
 	resp, err := dec.Next()
+	require.ErrorIs(t, err, ErrBodyTooLarge)
 	require.ErrorIs(t, err, ErrDataCorruption)
 	require.Empty(t, resp.Data)
 	require.LessOrEqual(t, cap(resp.Data), yencMaxPartSize)
