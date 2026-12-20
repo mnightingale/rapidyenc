@@ -286,12 +286,13 @@ const (
 	yencMinBufferSize = 1024
 )
 
+// computeExpectedSize sizes the output buffer from the =ypart range. The
+// =ybegin size is not used, so a body without =ypart starts at
+// yencMinBufferSize and grows as it is decoded.
 func (r *Response) computeExpectedSize() int {
-	// Allocate output buffer on first decode call
-	// Use size from headers, capped at yencMaxPartSize for safety
-	base := r.Metadata.PartSize
-	if base <= 0 {
-		base = r.Metadata.FileSize
+	var base int64
+	if r.hasPart {
+		base = r.Metadata.PartSize
 	}
 	// Clamp before the margin is added; a header size near MaxInt64 would
 	// overflow, and int(base) would truncate on a 32-bit platform

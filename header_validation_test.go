@@ -34,27 +34,31 @@ func TestYpartBounds(t *testing.T) {
 	}
 }
 
-// A header size close to MaxInt64 must clamp rather than overflow the margin.
+// A header size close to MaxInt64 must clamp rather than overflow the margin,
+// and only the =ypart range sizes the buffer.
 func TestExpectedSizeClamped(t *testing.T) {
 	cases := []struct {
+		hasPart  bool
 		partSize int64
 		fileSize int64
 		want     int
 	}{
-		{100, 0, yencMinBufferSize},
-		{0, 0, yencMinBufferSize},
-		{-1, -1, yencMinBufferSize},
-		{1 << 20, 0, 1<<20 + 64},
-		{1 << 40, 0, yencMaxPartSize},
-		{math.MaxInt64, 0, yencMaxPartSize},
-		{0, math.MaxInt64, yencMaxPartSize},
+		{true, 100, 0, yencMinBufferSize},
+		{true, 0, 0, yencMinBufferSize},
+		{true, -1, -1, yencMinBufferSize},
+		{true, 1 << 20, 0, 1<<20 + 64},
+		{true, 1 << 40, 0, yencMaxPartSize},
+		{true, math.MaxInt64, 0, yencMaxPartSize},
+		{true, 0, math.MaxInt64, yencMinBufferSize},
+		{false, 1 << 20, 1 << 20, yencMinBufferSize},
+		{false, math.MaxInt64, math.MaxInt64, yencMinBufferSize},
 	}
 
 	for _, tc := range cases {
-		r := &Response{}
+		r := &Response{hasPart: tc.hasPart}
 		r.Metadata.PartSize = tc.partSize
 		r.Metadata.FileSize = tc.fileSize
 		require.Equal(t, tc.want, r.computeExpectedSize(),
-			"partSize=%d fileSize=%d", tc.partSize, tc.fileSize)
+			"hasPart=%v partSize=%d fileSize=%d", tc.hasPart, tc.partSize, tc.fileSize)
 	}
 }

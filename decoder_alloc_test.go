@@ -2,6 +2,8 @@ package rapidyenc
 
 import (
 	"bytes"
+	"fmt"
+	"hash/crc32"
 	"io"
 	"sync"
 	"testing"
@@ -11,7 +13,7 @@ import (
 
 // Response.Data is handed to the caller and keeps its capacity for the lifetime
 // of the response, so anything allocated beyond the decoded length is overhead
-// the caller cannot reclaim. It is sized once, from the yEnc headers.
+// the caller cannot reclaim. It is sized once, from the =ypart range.
 func wantCap(partSize int) int {
 	return max(partSize+64, yencMinBufferSize)
 }
@@ -83,4 +85,30 @@ func TestDecodeNoExcessAllocationWithDataFunc(t *testing.T) {
 		}
 		require.Equal(t, want, cap(response.Data), "poolCap=%d", poolCap)
 	}
+}
+
+// Without =ypart the =ybegin size is ignored: a body that claims to be huge
+// gets the minimum buffer, and a real body without =ypart grows to fit.
+func TestDecodeSinglePartIgnoresBeginSize(t *testing.T) {
+	dec := NewDecoder(bytes.NewReader([]byte("=ybegin size=99999999 name=x\r\n.\r\n")), WithStatusLineAlreadyRead())
+	response, _ := dec.Next()
+	require.NotNil(t, response)
+	require.Equal(t, yencMinBufferSize, cap(response.Data))
+
+	raw := bytes.Repeat([]byte("abcdefgh"), 100_000/8)
+	encoded := new(bytes.Buffer)
+	enc, err := NewEncoder(encoded, Meta{}, WithRaw())
+	require.NoError(t, err)
+	_, err = enc.Write(raw)
+	require.NoError(t, err)
+	require.NoError(t, enc.Close())
+
+	stream := new(bytes.Buffer)
+	fmt.Fprintf(stream, "=ybegin line=128 size=%d name=x\r\n", len(raw))
+	stream.Write(encoded.Bytes())
+	fmt.Fprintf(stream, "\r\n=yend size=%d crc32=%08x\r\n.\r\n", len(raw), crc32.ChecksumIEEE(raw))
+
+	response, err = NewDecoder(stream, WithStatusLineAlreadyRead()).Next()
+	require.NoError(t, err)
+	require.Equal(t, raw, response.Data)
 }
