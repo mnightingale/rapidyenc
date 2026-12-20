@@ -321,7 +321,9 @@ func (r *Response) ensureData(decoder *Decoder, buf []byte) []byte {
 	switch space := cap(r.Data) - len(r.Data); {
 	case space >= len(buf):
 		return buf
-	case space > 0:
+	case space > 1:
+		// A single byte could be the "=" of "\r\n=y", which decodeYenc
+		// leaves unconsumed until it sees the byte after it.
 		return buf[:space]
 	default:
 		// The article holds more than its headers declared.

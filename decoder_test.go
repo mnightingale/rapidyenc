@@ -408,26 +408,27 @@ func TestSplitReadsTerminator(t *testing.T) {
 	}
 }
 
-// TestEnsureDataCutsTerminator decodes, in one read, articles without =yend
-// whose body is larger than the declared size=3. ensureData then limits each
-// decode call to the room left in Data (1024 bytes at first). With 128-byte
-// lines, bodies of 1006, 1007 and 1020 to 1023 bytes end a call after
-// "\r\n." or "\r\n.\r", which panicked like a split read; 1022 also ends
-// a call with only "\r\n", which decodeGeneric used to leave unconsumed.
+// TestEnsureDataCutsTerminator decodes, in one read, articles whose body is
+// larger than the declared size=3, so ensureData limits each decode call to
+// the room left in Data and cuts the input near the trailer or terminator.
 func TestEnsureDataCutsTerminator(t *testing.T) {
-	for size := 960; size <= 1100; size++ {
-		var b strings.Builder
-		b.WriteString("222 0 <c@x>\r\n=ybegin line=128 size=3 name=z\r\n")
-		for left := size; left > 0; left -= 128 {
-			b.WriteString(strings.Repeat("\x8b", min(left, 128)) + "\r\n")
+	for _, trailer := range []string{".\r\n", "=yend size=3\r\n.\r\n"} {
+		for size := 960; size <= 1100; size++ {
+			t.Run(fmt.Sprintf("%q/%d", trailer, size), func(t *testing.T) {
+				var b strings.Builder
+				b.WriteString("222 0 <c@x>\r\n=ybegin line=128 size=3 name=z\r\n")
+				for left := size; left > 0; left -= 128 {
+					b.WriteString(strings.Repeat("\x8b", min(left, 128)) + "\r\n")
+				}
+				b.WriteString(trailer)
+				var resp *Response
+				var err error
+				require.NotPanics(t, func() {
+					resp, err = NewDecoder(strings.NewReader(b.String())).Next()
+				})
+				require.ErrorIs(t, err, ErrDataCorruption)
+				require.Equal(t, bytes.Repeat([]byte("a"), size), resp.Data)
+			})
 		}
-		b.WriteString(".\r\n")
-		var resp *Response
-		var err error
-		require.NotPanics(t, func() {
-			resp, err = NewDecoder(strings.NewReader(b.String())).Next()
-		}, "body of %d bytes", size)
-		require.ErrorIs(t, err, ErrDataCorruption, "body of %d bytes", size)
-		require.Equal(t, bytes.Repeat([]byte("a"), size), resp.Data, "body of %d bytes", size)
 	}
 }
