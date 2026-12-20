@@ -76,7 +76,7 @@ func (r *Response) decode(decoder *Decoder, buf []byte) (read int, err error) {
 		}
 		read += int(n)
 		buf = buf[n:]
-		if r.body {
+		if r.body || r.eof {
 			return int(n), err
 		}
 	}
@@ -121,8 +121,8 @@ func (r *Response) decode(decoder *Decoder, buf []byte) (read int, err error) {
 					if err != nil {
 						return read, err
 					}
-					if r.body {
-						// Still decoding, need more data
+					if r.body || r.eof {
+						// Still decoding (need more data), or the article ended
 						return read, nil
 					}
 					// =ypart was encountered, switch to body decoding
@@ -300,75 +300,73 @@ func (r *Response) computeExpectedSize() int {
 	return expected
 }
 
-// ensureData returns the leading portion of buf that can be decoded into r.Data.
-// On first call it sizes the buffer from the yEnc header metadata.
+// ensureData sizes r.Data from the yEnc header metadata on first use.
 //
-// Decoding never produces more bytes than it consumes, so a buffer that cannot
-// take all of buf is fed a shorter slice rather than grown. r.Data is handed to
-// the caller and keeps its capacity for the lifetime of the response, so any
-// growth beyond the decoded length is overhead the caller cannot reclaim.
-func (r *Response) ensureData(decoder *Decoder, buf []byte) []byte {
-	if r.Data == nil {
-		expected := r.computeExpectedSize()
-		if decoder.dataFunc != nil {
-			r.Data = decoder.dataFunc()[:0]
-		}
-		if cap(r.Data) < expected {
-			r.Data = make([]byte, 0, expected)
-		}
+// r.Data is handed to the caller and keeps its capacity for the lifetime of
+// the response, so any growth beyond the decoded length is overhead the caller
+// cannot reclaim. Decoding never produces more bytes than it consumes, so
+// decodeYenc feeds the decoder no more input than r.Data has room for.
+func (r *Response) ensureData(decoder *Decoder) {
+	if r.Data != nil {
+		return
 	}
-
-	switch space := cap(r.Data) - len(r.Data); {
-	case space >= len(buf):
-		return buf
-	case space > 0:
-		return buf[:space]
-	default:
-		// The article holds more than its headers declared.
-		r.grow(len(r.Data) + len(buf))
-		return buf
+	expected := r.computeExpectedSize()
+	if decoder.dataFunc != nil {
+		r.Data = decoder.dataFunc()[:0]
+	}
+	if cap(r.Data) < expected {
+		r.Data = make([]byte, 0, expected)
 	}
 }
 
-// grow extends r.Data to at least n capacity.
-func (r *Response) grow(n int) {
-	if cap(r.Data) < n {
-		if n < 2*cap(r.Data) {
-			// Grow to 2x current capacity
-			n = 2 * cap(r.Data)
-		}
-		newData := append([]byte(nil), make([]byte, n)...)
-		i := copy(newData, r.Data)
-		r.Data = newData[:i]
-	}
+// makeRoom doubles the capacity of a full r.Data.
+func (r *Response) makeRoom() {
+	newData := make([]byte, len(r.Data), 2*cap(r.Data))
+	copy(newData, r.Data)
+	r.Data = newData
 }
 
+// decodeYenc decodes body data from buf into r.Data until buf runs out or
+// the body ends, in chunks that fit r.Data. Only the end of buf is the end
+// of the input, so the decoder state carries from one chunk to the next and
+// the adjustments for a partial "\r\n=y" are made once, after the last chunk.
 func (r *Response) decodeYenc(decoder *Decoder, buf []byte) (consumed int, err error) {
 	if len(buf) == 0 {
 		return 0, nil
 	}
 
-	buf = r.ensureData(decoder, buf)
+	r.ensureData(decoder)
 
-	offset := len(r.Data)
-	out := r.Data[offset : offset+len(buf)]
+	end := EndNone
+	for consumed < len(buf) && end == EndNone {
+		if len(r.Data) == cap(r.Data) {
+			r.makeRoom()
+		}
+		offset := len(r.Data)
+		chunk := buf[consumed:]
+		chunk = chunk[:min(len(chunk), cap(r.Data)-offset)]
 
-	var produced int
-	var decoded []byte
-	var end End
-
-	consumed, decoded, r.state, end, err = decodeIncremental(out, buf, r.state)
-	produced = len(decoded)
-	if produced > 0 {
-		r.Data = r.Data[:offset+produced]
-		r.Metadata.CRC = crcUpdate(r.Metadata.CRC, decoded)
-		r.Metadata.BytesProduced += int64(produced)
+		var n int
+		var decoded []byte
+		n, decoded, r.state, end, err = decodeIncremental(r.Data[offset:offset+len(chunk)], chunk, r.state)
+		if err != nil {
+			return consumed, err
+		}
+		consumed += n
+		if produced := len(decoded); produced > 0 {
+			r.Data = r.Data[:offset+produced]
+			r.Metadata.CRC = crcUpdate(r.Metadata.CRC, decoded)
+			r.Metadata.BytesProduced += int64(produced)
+		}
+		if n == 0 {
+			break
+		}
 	}
 
 	switch end {
 	case EndNone:
 		if r.state == StateCRLFEQ {
-			// Special case: found "\r\n=" but no more data - might be start of =yend
+			// Found "\r\n=" at the end of buf - might be start of =yend
 			r.state = StateCRLF
 			consumed -= 1 // Back up to allow =yend detection
 		}
@@ -377,9 +375,9 @@ func (r *Response) decodeYenc(decoder *Decoder, buf []byte) (consumed int, err e
 		r.body = false
 		consumed -= 2 // Back up to include "=y" for header processing
 	case EndArticle:
-		// Found ".\r\n" - NNTP article terminator, exit body mode
+		// Consumed "\r\n.\r\n" - NNTP article terminator, the response ends here
 		r.body = false
-		consumed -= 3 // Back up to include ".\r\n" for terminator detection
+		r.eof = true
 	}
 
 	return consumed, nil
