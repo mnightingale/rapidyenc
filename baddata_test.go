@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/stretchr/testify/require"
 )
@@ -118,4 +119,30 @@ func TestBadDataSingleCharGroup(t *testing.T) {
 	response := decodeUU(t, line[:1+4+1])
 	require.Equal(t, append(bytes.Repeat([]byte("abcdefghi"), 15), "abc"...), response.Data)
 	require.True(t, response.Metadata.BadData)
+}
+
+// A uuencoded body is decoded however the reads split it, including one larger
+// than the read buffer.
+func TestUUBodySpansReads(t *testing.T) {
+	raw := bytes.Repeat([]byte("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHI"), 2000)
+	var b strings.Builder
+	b.WriteString("222 Body follows\r\nbegin 644 big.bin\r\n")
+	for i := 0; i < len(raw); i += 45 {
+		b.WriteString(uuLine(raw[i:min(i+45, len(raw))]) + "\r\n")
+	}
+	b.WriteString("`\r\nend\r\n.\r\n")
+	require.Greater(t, b.Len(), defaultReadBufSize)
+
+	readers := map[string]func() io.Reader{
+		"whole":    func() io.Reader { return strings.NewReader(b.String()) },
+		"one byte": func() io.Reader { return iotest.OneByteReader(strings.NewReader(b.String())) },
+	}
+	for name, reader := range readers {
+		t.Run(name, func(t *testing.T) {
+			response, err := NewDecoder(reader()).Next()
+			require.NoError(t, err)
+			require.Equal(t, FormatUU, response.Metadata.Format)
+			require.Equal(t, raw, response.Data)
+		})
+	}
 }
