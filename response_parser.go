@@ -19,7 +19,7 @@ type responseParser struct {
 	sinkPlaced   bool  // sinkBase and sinkLimit are set for this body
 	sinkBase     int64 // sink position of the body's first byte
 	sinkLimit    int64 // sink position no write reaches, -1 for none
-	state        decodeState
+	yenc         bodyDecoder
 	eof          bool
 	body         bool
 	hasPart      bool
@@ -430,10 +430,8 @@ func (p *responseParser) keep(decoded []byte) {
 	p.r.Metadata.BytesProduced += int64(len(decoded))
 }
 
-// decodeYenc decodes body data from buf into p.r.Data, or the sink, until buf runs out or
-// the body ends, in chunks that fit p.r.Data. Only the end of buf is the end
-// of the input, so the decoder state carries from one chunk to the next and
-// the adjustments for a partial "\r\n=y" are made once, after the last chunk.
+// decodeYenc decodes body data from buf into p.r.Data, or the sink, until buf
+// runs out or the body ends, in chunks that fit p.r.Data.
 func (p *responseParser) decodeYenc(buf []byte) (consumed int, err error) {
 	if len(buf) == 0 {
 		return 0, nil
@@ -445,22 +443,20 @@ func (p *responseParser) decodeYenc(buf []byte) (consumed int, err error) {
 
 	end := endNone
 	for consumed < len(buf) && end == endNone {
-		chunk := buf[consumed:]
+		src := buf[consumed:]
 		var out []byte
 		if p.hasSink() {
-			out = p.settings.decodeScratch(len(chunk))
+			out = p.settings.decodeScratch(len(src))
 		} else {
 			if len(p.r.Data) == cap(p.r.Data) {
 				p.makeRoom()
 			}
-			offset := len(p.r.Data)
-			chunk = chunk[:min(len(chunk), cap(p.r.Data)-offset)]
-			out = p.r.Data[offset : offset+len(chunk)]
+			out = p.r.Data[len(p.r.Data):cap(p.r.Data)]
 		}
 
 		var n int
 		var decoded []byte
-		n, decoded, p.state, end, err = decodeIncremental(out, chunk, p.state)
+		n, decoded, end, err = p.yenc.decode(out, src)
 		if err != nil {
 			return consumed, err
 		}
@@ -474,18 +470,9 @@ func (p *responseParser) decodeYenc(buf []byte) (consumed int, err error) {
 	}
 
 	switch end {
-	case endNone:
-		if p.state == stateCRLFEQ {
-			// Found "\r\n=" at the end of buf - might be start of =yend
-			p.state = stateCRLF
-			consumed -= 1 // Back up to allow =yend detection
-		}
 	case endControl:
-		// Found "\r\n=y" - likely =yend line, exit body mode
 		p.body = false
-		consumed -= 2 // Back up to include "=y" for header processing
 	case endArticle:
-		// Consumed "\r\n.\r\n" - NNTP article terminator, the response ends here
 		p.body = false
 		p.eof = true
 	}
@@ -588,10 +575,10 @@ func (p *responseParser) decodeUU(line []byte) error {
 	return nil
 }
 
-// startYencBody starts decoding a yEnc body, which begins at the start of a line.
+// startYencBody starts decoding a yEnc body.
 func (p *responseParser) startYencBody() {
 	p.body = true
-	p.state = stateCRLF
+	p.yenc.start()
 }
 
 func (p *responseParser) processYencHeader(line []byte) {
