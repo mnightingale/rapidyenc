@@ -172,8 +172,9 @@ func TestNNTPCutOff(t *testing.T) {
 	lines := yenc.Encode("x.bin", yenc.Data(yenc.Random, 8192, 9), yenc.Options{})
 	c := connect(t, [][]string{lines}, fakeserver.Faults{DropInMultiline: map[string]int{"BODY": 5}})
 	c.send(t, "BODY 1")
+	c.next(t, 222, io.ErrUnexpectedEOF)
 	if r, err := c.dec.Next(); r != nil || !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("response present=%t, err=%v, want nil and unexpected EOF", r != nil, err)
+		t.Fatalf("response present=%t, err=%v, want nil and unexpected EOF on the next call", r != nil, err)
 	}
 }
 
