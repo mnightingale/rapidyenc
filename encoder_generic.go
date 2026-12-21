@@ -105,9 +105,11 @@ func encodeGeneric(lineSize int, colOffset *int, src []byte, dest []byte, doEnd 
 			if escapedLUT[c] != 0 && c != '.'-42 {
 				binary.LittleEndian.PutUint16(dest[write:], escapedLUT[c])
 				write += 2
+				col += 2
 			} else {
 				dest[write] = c + 42
 				write++
+				col++
 			}
 		}
 

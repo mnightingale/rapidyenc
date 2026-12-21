@@ -90,3 +90,11 @@ func TestEncodeSIMDEscapeRuns(t *testing.T) {
 		}
 	})
 }
+
+func TestEncodeSIMDSplitMatchesWhole(t *testing.T) {
+	eachKernel(t, encodeKernels, func(t *testing.T, k *kernel[blockEncoder]) {
+		checkSplitEncode(t, func(lineSize int, col *int, src, dest []byte, doEnd bool) []byte {
+			return encodeWith(k, lineSize, col, src, dest, doEnd)
+		})
+	})
+}
