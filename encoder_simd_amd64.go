@@ -7,23 +7,14 @@ import (
 	"simd/archsimd"
 )
 
-var (
-	encodeIncremental func(lineSize int, colOffset *int, src []byte, dest []byte, doEnd bool) []byte
-)
-
-func init() {
-	if archsimd.X86.AVX2() {
-		initAVX2Encoder()
-		encodeIncremental = encodeAVX2
-		encoderKernel = "AVX2"
-	} else {
-		encodeIncremental = encodeGeneric
-		encoderKernel = "generic"
-	}
-}
-
-func encodeAVX2(lineSize int, colOffset *int, src []byte, dest []byte, doEnd bool) []byte {
-	return encodeSIMD(lineSize, colOffset, src, dest, doEnd, encodeSIMDAVX2)
+// archEncodeKernels are the amd64 encode kernels.
+func archEncodeKernels() []*kernel[blockEncoder] {
+	return []*kernel[blockEncoder]{{
+		name:      "AVX2",
+		supported: archsimd.X86.AVX2,
+		setup:     initAVX2Encoder,
+		blocks:    encodeSIMDAVX2,
+	}}
 }
 
 var (
@@ -113,9 +104,9 @@ func initAVX2Encoder() {
 }
 
 // encodeSIMDAVX2 performs the AVX2 SIMD encoding kernel.
-// It returns (consumed, written) indicating how many source bytes were
-// consumed and how many destination bytes were written.
-func encodeSIMDAVX2(lineSize int, colOffset *int, src []byte, dest []byte) (int, int) {
+// It returns how many source bytes were consumed, how many destination bytes
+// were written, and the column the next byte starts at.
+func encodeSIMDAVX2(lineSize, column int, src, dest []byte) (consumed, written, col int) {
 	const vecSize = 32
 	const chunk = vecSize * 2 // 64 bytes per iteration
 	length := len(src)
@@ -123,13 +114,13 @@ func encodeSIMDAVX2(lineSize int, colOffset *int, src []byte, dest []byte) (int,
 	// Need at least chunk+1 bytes for the SIMD loop to operate safely.
 	// The extra 1 is for the fast-path shifted load (1 byte before current position).
 	if length <= chunk+1 || lineSize < 16 {
-		return 0, 0
+		return 0, 0, column
 	}
 
 	pos := 0 // read position in src
 	wp := 0  // write position in dest
 	lineSizeOffset := -lineSize + 1
-	col := *colOffset + lineSizeOffset
+	col = column + lineSizeOffset
 
 	// Pre-loop: always process at least one byte to ensure the fast-path
 	// shifted load at pos-1 is valid on the first iteration.
@@ -382,8 +373,7 @@ func encodeSIMDAVX2(lineSize int, colOffset *int, src []byte, dest []byte) (int,
 		}
 	}
 
-	*colOffset = col + lineSize - 1
-	return pos, wp
+	return pos, wp, col + lineSize - 1
 }
 
 // encodeEOLHandle handles end-of-line processing and prepares next iteration.

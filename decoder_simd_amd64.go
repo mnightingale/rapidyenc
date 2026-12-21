@@ -8,39 +8,27 @@ import (
 	"unsafe"
 )
 
-var (
-	compactLUT        [32768][16]byte
-	decodeIncremental func(dest, src []byte, state State) (nSrc int, decoded []byte, pState State, end End, err error)
-	// decodeBlocks is the SIMD kernel decodeIncremental uses, or nil when it
-	// falls back to decodeGeneric.
-	decodeBlocks blockDecoder
-)
-
-func init() {
-	// As in the C++ dispatch, AVX-512 CPUs without VBMI2 keep the AVX2 level:
-	// there is no separate AVX3 decoder.
-	switch {
-	case archsimd.X86.AVX512() && archsimd.X86.AVX512VBMI2():
-		initAVX2()
-		decodeBlocks = decodeSIMDAVX2[isaVBMI2]
-		decodeIncremental = decodeSIMDIncremental
-		decoderKernel = "VBMI2"
-	case archsimd.X86.AVX2():
-		initCompactLUT()
-		initAVX2()
-		decodeBlocks = decodeSIMDAVX2[isaAVX2]
-		decodeIncremental = decodeSIMDIncremental
-		decoderKernel = "AVX2"
-	default:
-		decodeIncremental = decodeGeneric
-		decoderKernel = "generic"
+// archDecodeKernels are the amd64 decode kernels. As in the C++ dispatch,
+// AVX-512 CPUs without VBMI2 use the AVX2 level: there is no separate AVX3
+// decoder.
+func archDecodeKernels() []*kernel[blockDecoder] {
+	return []*kernel[blockDecoder]{
+		{
+			name:      "VBMI2",
+			supported: func() bool { return archsimd.X86.AVX512() && archsimd.X86.AVX512VBMI2() },
+			setup:     initAVX2,
+			blocks:    decodeSIMDAVX2[isaVBMI2],
+		},
+		{
+			name:      "AVX2",
+			supported: archsimd.X86.AVX2,
+			setup: func() {
+				buildCompactLUT()
+				initAVX2()
+			},
+			blocks: decodeSIMDAVX2[isaAVX2],
+		},
 	}
-}
-
-// decodeSIMDIncremental runs decodeBlocks, the AVX2 kernel at whichever ISA
-// level init chose, through decodeSIMD.
-func decodeSIMDIncremental(dest, src []byte, state State) (nSrc int, decoded []byte, pState State, end End, err error) {
-	return decodeSIMD(64, dest, src, state, decodeBlocks)
 }
 
 // isaLevel orders the instruction sets the AVX2 decode kernel can target, as
@@ -99,26 +87,6 @@ var (
 	broadcastFF                                                     archsimd.Uint8x32
 	broadcastNeg64                                                  archsimd.Int8x32
 )
-
-// initCompactLUT builds the shuffle table the AVX2 level compacts with. The
-// VBMI2 level compresses with VPCOMPRESSB instead and doesn't need it.
-func initCompactLUT() {
-	const tableSize = 16
-	for i := range compactLUT {
-		k := i
-		p := 0
-		for j := range tableSize {
-			if (k & 1) == 0 {
-				compactLUT[i][p] = byte(j)
-				p++
-			}
-			k >>= 1
-		}
-		for ; p < tableSize; p++ {
-			compactLUT[i][p] = 0x80
-		}
-	}
-}
 
 // initAVX2 builds the vector constants used by the AVX2 kernel at every ISA
 // level. Only call it when AVX2 is available: constructing the vectors below
@@ -202,10 +170,6 @@ func decodeSIMDAVX2[L isa](dest, src []byte, escFirst uint64, nextMask uint16) (
 	produced := 0
 
 	dest = dest[:len(src)]
-
-	// TODO: need this?
-	isRaw := true
-	searchEnd := true
 
 	var yencOffset archsimd.Int8x32
 	if escFirst > 0 {

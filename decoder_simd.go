@@ -1,11 +1,64 @@
-//go:build !cgo && goexperiment.simd
+//go:build !cgo && goexperiment.simd && (amd64 || arm64)
 
 package rapidyenc
 
 import (
 	"bytes"
+	"sync"
 	"unsafe"
 )
+
+// The SIMD decode kernels undo NNTP dot-stuffing and stop at the end of a
+// yEnc body or an article, as decodeGeneric does.
+const (
+	isRaw     = true
+	searchEnd = true
+)
+
+var (
+	// decodeKernels lists the decode kernels for this architecture, best first.
+	decodeKernels      = append(archDecodeKernels(), &kernel[blockDecoder]{name: "generic"})
+	decodeKernelActive = chooseKernel(decodeKernels)
+)
+
+// DecodeKernel returns the name of the implementation being used for decode operations
+func DecodeKernel() string {
+	return decodeKernelActive.name
+}
+
+func decodeIncremental(dest, src []byte, state State) (nSrc int, decoded []byte, pState State, end End, err error) {
+	return decodeWith(decodeKernelActive, dest, src, state)
+}
+
+// decodeWith decodes as decodeIncremental does, with kernel k.
+func decodeWith(k *kernel[blockDecoder], dest, src []byte, state State) (nSrc int, decoded []byte, pState State, end End, err error) {
+	if k.blocks == nil {
+		return decodeGeneric(dest, src, state)
+	}
+	return decodeSIMD(64, dest, src, state, k.blocks)
+}
+
+var compactLUT [32768][16]byte
+
+// buildCompactLUT builds the shuffle table that packs the bytes a 16-bit mask
+// keeps to the front of a vector.
+var buildCompactLUT = sync.OnceFunc(func() {
+	const tableSize = 16
+	for i := range compactLUT {
+		k := i
+		p := 0
+		for j := range tableSize {
+			if (k & 1) == 0 {
+				compactLUT[i][p] = byte(j)
+				p++
+			}
+			k >>= 1
+		}
+		for ; p < tableSize; p++ {
+			compactLUT[i][p] = 0x80
+		}
+	}
+})
 
 // blockDecoder is a SIMD decode kernel. It decodes whole 64-byte blocks of src
 // into dest, carrying the escape and dot-stuffing state in escFirst and
@@ -21,8 +74,6 @@ func decodeSIMD(
 	state State,
 	kernel blockDecoder,
 ) (nSrc int, decoded []byte, pState State, end End, err error) {
-	const dotUnstuffing = true
-	const searchEnd = true
 	length := len(src)
 
 	if length <= width*2 {
@@ -46,10 +97,10 @@ func decodeSIMD(
 	lenBuffer := width - 1
 	if searchEnd {
 		lenBuffer += 3
-		if dotUnstuffing {
+		if isRaw {
 			lenBuffer += 1
 		}
-	} else if dotUnstuffing {
+	} else if isRaw {
 		lenBuffer += 3
 	}
 
@@ -59,7 +110,7 @@ func decodeSIMD(
 
 		switch state {
 		case StateCRLF:
-			if dotUnstuffing && src[0] == '.' {
+			if isRaw && src[0] == '.' {
 				nextMask = 1
 				if searchEnd && bytes.HasPrefix(src[1:], []byte("\r\n")) {
 					state = StateCRLF
@@ -74,7 +125,7 @@ func decodeSIMD(
 				return consumed + 2, dest[:produced], state, EndControl, nil
 			}
 		case StateCR:
-			if dotUnstuffing && len(src) >= 2 && src[0] == '\n' && src[1] == '.' {
+			if isRaw && len(src) >= 2 && src[0] == '\n' && src[1] == '.' {
 				nextMask = 2
 				if searchEnd && bytes.HasPrefix(src[2:], []byte("\r\n")) {
 					state = StateCRLF
