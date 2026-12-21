@@ -588,6 +588,12 @@ func (p *responseParser) decodeUU(line []byte) error {
 	return nil
 }
 
+// startYencBody starts decoding a yEnc body, which begins at the start of a line.
+func (p *responseParser) startYencBody() {
+	p.body = true
+	p.state = StateCRLF
+}
+
 func (p *responseParser) processYencHeader(line []byte) {
 	var err error
 	if bytes.HasPrefix(line, []byte("=ybegin ")) {
@@ -600,7 +606,7 @@ func (p *responseParser) processYencHeader(line []byte) {
 		p.r.Metadata.FileName, _ = extractString(line, []byte(" name="))
 		if p.r.Metadata.PartNumber, err = extractInt(line, []byte(" part=")); err != nil {
 			// Not multi-part, so body starts immediately after =ybegin
-			p.body = true
+			p.startYencBody()
 			p.r.Metadata.PartSize = p.r.Metadata.FileSize
 		}
 		p.r.Metadata.TotalParts, _ = extractInt(line, []byte(" total="))
@@ -613,7 +619,7 @@ func (p *responseParser) processYencHeader(line []byte) {
 			p.rejectSink("a second =ypart in one response")
 		}
 		p.hasPart = true
-		p.body = true
+		p.startYencBody()
 		line = line[len("=ypart"):]
 		var begin int64
 		// Convert from 1-based to 0-based indexing, ignoring a begin below 1
