@@ -68,8 +68,8 @@ jobs:
           paths: "unit-tests-*.xml"
 
   # Runs the no-cgo SIMD tests on an emulated Ice Lake server CPU (AVX-512
-  # VBMI2) under Intel SDE, so the VBMI2 decode kernel is tested without
-  # AVX-512 hardware.
+  # VBMI2) under Intel SDE, so the VBMI2 decode and encode kernels are tested
+  # without AVX-512 hardware.
   test-sde:
     name: Test (ubuntu-latest - no-cgo-simd - SDE icx)
     runs-on: ubuntu-latest
@@ -81,8 +81,9 @@ jobs:
       # Go's async preemption signals crash the runtime under SDE's binary
       # instrumentation; the tests don't need them.
       GODEBUG: asyncpreemptoff=1
-      # The kernel the emulated CPU must select.
+      # The kernels the emulated CPU must select.
       RAPIDYENC_WANT_DECODE_KERNEL: VBMI2
+      RAPIDYENC_WANT_ENCODE_KERNEL: VBMI2
 
     steps:
       - name: Checkout code
@@ -111,6 +112,9 @@ jobs:
       # The full run below uses --format pkgname, which hides t.Logf output.
       - name: Check selected decode kernel
         run: go test -count=1 -v -run '^TestDecodeKernelIsExpected$' -exec "$SDE_EXEC" .
+
+      - name: Check selected encode kernel
+        run: go test -count=1 -v -run '^TestEncodeKernelIsExpected$' -exec "$SDE_EXEC" .
 
       - name: Run tests
         run: |
