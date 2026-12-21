@@ -29,11 +29,12 @@ type responseParser struct {
 	hasCrc       bool
 	hasEmptyLine bool // for article requests has the empty line separating headers and body been seen
 	oversized    bool // the body outgrew maxBodySize and was discarded
+	fileName     string // the last =ybegin name, kept across responses
 }
 
 // reset starts parsing a new response into r.
 func (p *responseParser) reset(r *Response, settings *decodeSettings) {
-	*p = responseParser{r: r, settings: settings}
+	*p = responseParser{r: r, settings: settings, fileName: p.fileName}
 }
 
 // feed consumes raw NNTP protocol bytes from buf, writing any decoded payload bytes to p.r.Data.
@@ -590,7 +591,13 @@ func (p *responseParser) processYencHeader(line []byte) {
 		p.hasBegin = true
 		line = line[len("=ybegin"):]
 		p.r.Metadata.FileSize, _ = extractInt(line, []byte(" size="))
-		p.r.Metadata.FileName, _ = extractString(line, []byte(" name="))
+		if name, err := extractBytes(line, []byte(" name=")); err == nil {
+			// Parts of one file arrive in sequence, so the name rarely changes.
+			if string(name) != p.fileName {
+				p.fileName = string(name)
+			}
+			p.r.Metadata.FileName = p.fileName
+		}
 		if p.r.Metadata.PartNumber, err = extractInt(line, []byte(" part=")); err != nil {
 			// Not multi-part, so body starts immediately after =ybegin
 			p.startYencBody()
@@ -635,17 +642,22 @@ func (p *responseParser) processYencHeader(line []byte) {
 }
 
 func extractString(data, substr []byte) (string, error) {
+	b, err := extractBytes(data, substr)
+	return string(b), err
+}
+
+func extractBytes(data, substr []byte) ([]byte, error) {
 	start := bytes.Index(data, substr)
 	if start == -1 {
-		return "", errKeyNotFound
+		return nil, errKeyNotFound
 	}
 
 	data = data[start+len(substr):]
 	if end := bytes.IndexAny(data, "\x00\r\n"); end != -1 {
-		return string(data[:end]), nil
+		return data[:end], nil
 	}
 
-	return string(data), nil
+	return data, nil
 }
 
 func extractInt(data, substr []byte) (int64, error) {

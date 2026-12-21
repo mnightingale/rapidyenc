@@ -76,7 +76,7 @@ func TestExpectedSizeClamped(t *testing.T) {
 }
 
 // Headers routinely omit keys such as part= and pcrc32=, so a missing key must
-// not allocate; only the file name should.
+// not allocate, and a file name the previous response also had is reused.
 func TestYencHeaderParsingAllocations(t *testing.T) {
 	begin := []byte("=ybegin line=128 size=-1 name=unknown.bin")
 	end := []byte("=yend size=100 crc32=deadbeef")
@@ -88,5 +88,21 @@ func TestYencHeaderParsingAllocations(t *testing.T) {
 		p.processYencHeader(begin)
 		p.processYencHeader(end)
 	})
-	require.Equal(t, 1.0, allocs)
+	require.Zero(t, allocs)
+}
+
+func TestYencHeaderFileNameChanges(t *testing.T) {
+	var settings decodeSettings
+	var p responseParser
+	for _, name := range []string{"a.bin", "a.bin", "b.bin", "", "a.bin"} {
+		var response Response
+		p.reset(&response, &settings)
+		p.processYencHeader([]byte("=ybegin line=128 size=1 name=" + name))
+		require.Equal(t, name, response.Metadata.FileName)
+	}
+
+	var response Response
+	p.reset(&response, &settings)
+	p.processYencHeader([]byte("=ybegin line=128 size=1"))
+	require.Empty(t, response.Metadata.FileName)
 }
