@@ -35,10 +35,12 @@ func encodeIncremental(lineLength int, column *int, src []byte, dest []byte, isE
 
 	out := dest[:length]
 
-	// The C encoder leaves the column one short when src ends on the last
-	// character of a line (https://github.com/animetosho/rapidyenc/issues/12),
-	// so derive it from the output instead.
-	if i := bytes.LastIndexByte(out, '\n'); i >= 0 {
+	// The C encoder leaves the column at lineLength-1 when src ends on the
+	// last character of a line (https://github.com/animetosho/rapidyenc/issues/12),
+	// so for that column derive it from the output instead.
+	if int(col) != lineLength-1 {
+		*column = int(col)
+	} else if i := bytes.LastIndexByte(out, '\n'); i >= 0 {
 		*column = len(out) - i - 1
 	} else {
 		*column += len(out)
