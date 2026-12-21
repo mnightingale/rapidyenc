@@ -656,7 +656,7 @@ func (r *Response) processYencHeader(line []byte) {
 func extractString(data, substr []byte) (string, error) {
 	start := bytes.Index(data, substr)
 	if start == -1 {
-		return "", fmt.Errorf("substr not found: %s", substr)
+		return "", errKeyNotFound
 	}
 
 	data = data[start+len(substr):]
@@ -670,7 +670,7 @@ func extractString(data, substr []byte) (string, error) {
 func extractInt(data, substr []byte) (int64, error) {
 	start := bytes.Index(data, substr)
 	if start == -1 {
-		return 0, fmt.Errorf("substr not found: %s", substr)
+		return 0, errKeyNotFound
 	}
 
 	data = data[start+len(substr):]
@@ -682,6 +682,7 @@ func extractInt(data, substr []byte) (int64, error) {
 }
 
 var (
+	errKeyNotFound = errors.New("key not found")
 	errCrcNotfound = errors.New("crc not found")
 )
 

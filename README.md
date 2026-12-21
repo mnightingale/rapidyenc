@@ -124,9 +124,9 @@ That the name is not known until a part has been decoded is not a problem for th
 `Sequential(w)` adapts an `io.Writer` for a body with no meaningful offset, such as an `XZVER` or `XZHDR` response, or a destination that cannot seek. Each write must continue where the last ended from 0; a multipart body that starts elsewhere fails with `ErrNotSequential` rather than being appended in the wrong place. That is also the case where buffering costs most: `Response.Data` sizes itself from the `=ypart` range, so a response without one starts at 1 KiB and doubles up to 10 MiB, allocating ~3x the payload. A sink is fed in read-buffer sized chunks, so nothing grows. `BenchmarkUnknownSize` decodes an 8 MiB article with `size=-1` three ways:
 
 ```
-BenchmarkUnknownSize/Data         2355240 ns/op   3562 MB/s   27264504 B/op   33 allocs/op
-BenchmarkUnknownSize/PooledData   1494211 ns/op   5614 MB/s        563 B/op   14 allocs/op
-BenchmarkUnknownSize/Sink         1557197 ns/op   5387 MB/s        674 B/op   15 allocs/op
+BenchmarkUnknownSize/Data         2377662 ns/op   3528 MB/s   27262378 B/op   18 allocs/op
+BenchmarkUnknownSize/PooledData   1475701 ns/op   5684 MB/s        384 B/op    3 allocs/op
+BenchmarkUnknownSize/Sink         1563735 ns/op   5364 MB/s        496 B/op    4 allocs/op
 ```
 
 The gain is from not growing a buffer, so `WithDataFunc` handing out reused 10 MiB buffers does as well. A sink does it without holding a worst-case buffer per connection, and the body goes straight to its destination rather than being copied out of `Data`.
