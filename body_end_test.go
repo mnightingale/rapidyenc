@@ -115,6 +115,33 @@ func TestBodyLargerThanMaxPartSize(t *testing.T) {
 	requireFollowUp(t, dec)
 }
 
+func TestBodyLimitIndependentOfCapacity(t *testing.T) {
+	for _, size := range []int{maxBodySize - 1, maxBodySize, maxBodySize + 1, 11 << 20} {
+		wire := yencArticle(size, fmt.Sprintf("=yend size=%d\r\n.\r\n", size))
+		wire = strings.Replace(wire, "size=3 ", fmt.Sprintf("size=%d ", size), 1)
+		for _, poolCap := range []int{0, maxBodySize, 12 << 20} {
+			t.Run(fmt.Sprintf("size=%d/pool=%d", size, poolCap), func(t *testing.T) {
+				var opts []DecoderOption
+				if poolCap > 0 {
+					opts = append(opts, WithDataFunc(func() []byte { return make([]byte, 0, poolCap) }))
+				}
+				dec := NewDecoder(strings.NewReader(wire+followUp), opts...)
+				resp, err := dec.Next()
+				require.NotNil(t, resp)
+				if size <= maxBodySize {
+					require.NoError(t, err)
+					require.Len(t, resp.Data, size)
+				} else {
+					require.ErrorIs(t, err, ErrBodyTooLarge)
+					require.Empty(t, resp.Data)
+					require.Zero(t, resp.Metadata.BytesProduced)
+				}
+				requireFollowUp(t, dec)
+			})
+		}
+	}
+}
+
 func TestUUBodyLargerThanMaxPartSize(t *testing.T) {
 	line := uuLine(bytes.Repeat([]byte("abc"), 15)) + "\r\n"
 	var b strings.Builder
