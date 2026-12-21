@@ -29,6 +29,10 @@ type responseParser struct {
 	hasCrc       bool
 	hasEmptyLine bool   // for article requests has the empty line separating headers and body been seen
 	oversized    bool   // the body outgrew maxBodySize and was discarded
+	multiBody    bool   // more than one yEnc body has started in this response
+	bodyBytes    int64  // decoded bytes produced in the current yEnc body
+	bodyCRC      uint32 // CRC32 of the current yEnc body
+	bodyErr      error  // first validation error from an earlier yEnc body in this response
 	fileName     string // the last =ybegin name, kept across responses
 }
 
@@ -56,20 +60,43 @@ func (p *responseParser) metaError() error {
 		return fmt.Errorf("[rapidyenc] body larger than %d bytes discarded: %w", maxBodySize, ErrBodyTooLarge)
 	}
 	if p.r.Metadata.Format == FormatYenc {
-		if !p.hasBegin {
-			return fmt.Errorf("[rapidyenc] end of article without finding \"=ybegin\" header: %w", ErrDataMissing)
+		if p.bodyErr != nil {
+			return p.bodyErr
 		}
-		if !p.hasEnd {
-			return fmt.Errorf("[rapidyenc] end of article without finding \"=yend\" trailer: %w", ErrDataCorruption)
-		}
-		if (!p.hasPart && p.r.Metadata.FileSize > 0 && p.r.Metadata.FileSize != p.r.Metadata.BytesProduced) || (p.hasPart && p.r.Metadata.PartSize != p.r.Metadata.BytesProduced) {
-			return fmt.Errorf("[rapidyenc] expected size %d but got %d: %w", p.r.Metadata.PartSize, p.r.Metadata.BytesProduced, ErrDataCorruption)
-		}
-		if p.hasCrc && p.r.Metadata.ExpectedCRC != p.r.Metadata.CRC {
-			return fmt.Errorf("[rapidyenc] expected decoded data to have CRC32 hash %#08x but got %#08x: %w", p.r.Metadata.ExpectedCRC, p.r.Metadata.CRC, ErrCrcMismatch)
-		}
+		return p.checkBody()
 	}
 	return nil
+}
+
+func (p *responseParser) checkBody() error {
+	if !p.hasBegin {
+		return fmt.Errorf("[rapidyenc] end of article without finding \"=ybegin\" header: %w", ErrDataMissing)
+	}
+	if !p.hasEnd {
+		return fmt.Errorf("[rapidyenc] end of article without finding \"=yend\" trailer: %w", ErrDataCorruption)
+	}
+	if (!p.hasPart && p.r.Metadata.FileSize > 0 && p.r.Metadata.FileSize != p.bodyBytes) || (p.hasPart && p.r.Metadata.PartSize != p.bodyBytes) {
+		return fmt.Errorf("[rapidyenc] expected size %d but got %d: %w", p.r.Metadata.PartSize, p.bodyBytes, ErrDataCorruption)
+	}
+	if p.hasCrc && p.r.Metadata.ExpectedCRC != p.bodyCRC {
+		return fmt.Errorf("[rapidyenc] expected decoded data to have CRC32 hash %#08x but got %#08x: %w", p.r.Metadata.ExpectedCRC, p.bodyCRC, ErrCrcMismatch)
+	}
+	return nil
+}
+
+// finishPreviousBody validates a completed or abandoned body before a new one
+// begins in the same response, preserving the first error and resetting
+// per-body trailer state so a new body cannot inherit an earlier =yend.
+func (p *responseParser) finishPreviousBody() {
+	if p.bodyErr == nil {
+		p.bodyErr = p.checkBody()
+	}
+	p.multiBody = true
+	p.hasEnd = false
+	p.hasCrc = false
+	p.bodyBytes = 0
+	p.bodyCRC = 0
+	p.r.Metadata.ExpectedCRC = 0
 }
 
 func (p *responseParser) decode(buf []byte) (read int, err error) {
@@ -433,6 +460,12 @@ func (p *responseParser) keep(decoded []byte) {
 	}
 	p.r.Metadata.CRC = crcUpdate(p.r.Metadata.CRC, decoded)
 	p.r.Metadata.BytesProduced += int64(len(decoded))
+	p.bodyBytes += int64(len(decoded))
+	if p.multiBody {
+		p.bodyCRC = crcUpdate(p.bodyCRC, decoded)
+	} else {
+		p.bodyCRC = p.r.Metadata.CRC
+	}
 }
 
 // decodeYenc decodes body data from buf into p.r.Data, or the sink, until buf
@@ -590,7 +623,12 @@ func (p *responseParser) processYencHeader(line []byte) {
 	var err error
 	if bytes.HasPrefix(line, []byte("=ybegin ")) {
 		if p.hasBegin {
+			p.finishPreviousBody()
 			p.rejectSink("a second =ybegin in one response")
+			p.hasPart = false
+			p.partValid = false
+			p.r.Metadata.PartSize = 0
+			p.r.Metadata.PartNumber = 0
 		}
 		p.hasBegin = true
 		line = line[len("=ybegin"):]
@@ -618,6 +656,9 @@ func (p *responseParser) processYencHeader(line []byte) {
 		}
 	} else if bytes.HasPrefix(line, []byte("=ypart ")) {
 		// =ypart signals start of body data in multi-part files
+		if p.hasPart || p.hasEnd {
+			p.finishPreviousBody()
+		}
 		if p.hasPart {
 			p.rejectSink("a second =ypart in one response")
 		}
