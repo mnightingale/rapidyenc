@@ -25,7 +25,42 @@ func init() {
 }
 
 func decodeAVX2(dest, src []byte, state State) (nSrc int, decoded []byte, pState State, end End, err error) {
-	return decodeSIMD(64, dest, src, state, decodeSIMDAVX2)
+	return decodeSIMD(64, dest, src, state, decodeSIMDAVX2[isaAVX2])
+}
+
+// isaLevel orders the instruction sets the AVX2 decode kernel can target, as
+// the C++ ISA_LEVEL_* values do for do_decode_avx2's use_isa parameter.
+type isaLevel uintptr
+
+const (
+	isaLevelAVX2 isaLevel = iota + 1
+	isaLevelAVX3
+	isaLevelVBMI2
+)
+
+// isaAVX2 selects the AVX2 level of decodeSIMDAVX2.
+type isaAVX2 [isaLevelAVX2]byte
+
+// isa lists the levels decodeSIMDAVX2 can be compiled for. Each member is a
+// byte array whose length is its level, so no two members share an underlying
+// type. Go compiles one copy of a generic function per underlying type (GC
+// shape), so every level gets its own kernel and useISA folds to a constant
+// inside it: the branches for other levels are compiled out, as the C++
+// template does. Levels start at 1, so no member is a zero-size array.
+//
+// Keep each level's array length equal to its level. Two members with the same
+// underlying type, such as struct{}, would share one kernel, and so would a
+// level read through a method on the type parameter: both go through a runtime
+// dictionary instead of folding.
+type isa interface {
+	isaAVX2
+}
+
+// useISA reports the level L stands for. The compiler folds it to a constant
+// in each copy of the kernel.
+func useISA[L isa]() isaLevel {
+	var l L
+	return isaLevel(unsafe.Sizeof(l))
 }
 
 var (
@@ -106,7 +141,9 @@ func initAVX2() {
 	broadcastFF = archsimd.BroadcastUint8x32(0xff)
 }
 
-func decodeSIMDAVX2(dest, src []byte, escFirst uint64, nextMask uint16) (int, int, uint64, uint16) {
+// decodeSIMDAVX2 is the port of the C++ do_decode_avx2. The ISA level L is
+// fixed when the code compiles; see isa.
+func decodeSIMDAVX2[L isa](dest, src []byte, escFirst uint64, nextMask uint16) (int, int, uint64, uint16) {
 	if len(dest) < len(src) {
 		panic("slice y is shorter than slice x")
 	}
