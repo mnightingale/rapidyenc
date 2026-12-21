@@ -90,3 +90,45 @@ func TestNextReaderWithoutProgress(t *testing.T) {
 	_, err := dec.Next()
 	require.True(t, errors.Is(err, io.ErrNoProgress), "got %v", err)
 }
+
+type oneShotErrReader struct {
+	reads int
+	data  string
+	err   error
+}
+
+func (r *oneShotErrReader) Read(p []byte) (int, error) {
+	r.reads++
+	if r.reads == 1 {
+		return copy(p, r.data), r.err
+	}
+	return 0, io.EOF
+}
+
+// An error returned together with a complete response and the start of the next
+// one must be retained and returned for the second response without reading again.
+func TestNextPreservesReadErrorAcrossResponses(t *testing.T) {
+	sentinel := errors.New("one-time read error")
+	rd := &oneShotErrReader{
+		data: "200 hello\r\n222 body par",
+		err:  sentinel,
+	}
+	dec := NewDecoder(rd)
+	dec.Expect("A", nil)
+	dec.Expect("B", nil)
+
+	a, err := dec.Next()
+	require.NoError(t, err)
+	require.Equal(t, "A", a.Request)
+
+	b, err := dec.Next()
+	require.NotNil(t, b)
+	require.Equal(t, "B", b.Request)
+	require.ErrorIs(t, err, sentinel)
+
+	next, err := dec.Next()
+	require.Nil(t, next)
+	require.ErrorIs(t, err, sentinel)
+	require.Equal(t, []any{"B"}, dec.Pending())
+	require.Equal(t, 1, rd.reads)
+}
