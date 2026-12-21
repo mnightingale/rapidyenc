@@ -103,6 +103,48 @@ if response != nil && response.Data != nil {
 }
 ```
 
+#### Expect
+
+`Expect` records that a request has been sent, so its response can be paired with it. Responses come back in the order the requests went out, so the decoder holds the queue itself rather than relying on the caller to keep one in step. The value passed is opaque and comes back as `Response.Request`.
+
+The second argument is an `io.WriterAt` for the decoded body, or `nil` to collect it into `Response.Data` as usual. The body is written at the offset the yEnc headers declare, so parts fetched out of order on separate connections each land in the right place:
+
+```go
+f, err := os.Create("output.bin")
+
+dec := rapidyenc.NewDecoder(conn, rapidyenc.WithStatusLineAlreadyRead())
+dec.Expect(articleID, f, rapidyenc.WithSinkEnd(fileSize))
+response, err := dec.Next()
+// response.Request is articleID, response.Data is nil, the payload is in f
+```
+
+Binding the destination to the request rather than picking it from the response matters: `Meta.FileName` is whatever the poster put in the headers, so it is not something to open a file by. Only the offset is taken from the headers.
+
+That the name is not known until a part has been decoded is not a problem for this. Open a file under a name you chose, give it as the sink for every part of the file, and rename it once the file is complete. `Metadata.FileName` is there to inform that decision rather than to make it, and the decoder never acts on it. One `*os.File` can be the sink for several Decoders at once, so parts arriving on different connections write into it concurrently without a lock.
+
+`Sequential(w)` adapts an `io.Writer` for a body with no meaningful offset, such as an `XZVER` or `XZHDR` response, or a destination that cannot seek. Each write must continue where the last ended from 0; a multipart body that starts elsewhere fails with `ErrNotSequential` rather than being appended in the wrong place. That is also the case where buffering costs most: `Response.Data` sizes itself from the `=ypart` range, so a response without one starts at 1 KiB and doubles up to 10 MiB, allocating ~3x the payload. A sink is fed in read-buffer sized chunks, so nothing grows. `BenchmarkUnknownSize` decodes an 8 MiB article with `size=-1` three ways:
+
+```
+BenchmarkUnknownSize/Data         2377662 ns/op   3528 MB/s   27262378 B/op   18 allocs/op
+BenchmarkUnknownSize/PooledData   1475701 ns/op   5684 MB/s        384 B/op    3 allocs/op
+BenchmarkUnknownSize/Sink         1563735 ns/op   5364 MB/s        496 B/op    4 allocs/op
+```
+
+The gain is from not growing a buffer, so `WithDataFunc` handing out reused 10 MiB buffers does as well. A sink does it without holding a worst-case buffer per connection, and the body goes straight to its destination rather than being copied out of `Data`.
+
+Four things to know:
+
+- A failed write does not abort the response. The rest of it still has to be read or the connection is left mid-article, so the body is discarded and the failure reported as `Response.SinkFailed` and `Response.SinkError` once the response completes. The article has to be fetched again; the connection does not.
+- Bytes reach the sink before they are validated. The size and CRC32 in `=yend` can only be checked once the response ends, so `Next` may return `ErrDataCorruption` or `ErrCrcMismatch` after a whole part has already been written.
+- A body is not written when the headers give it no safe place: an `=ypart` without a valid range, a second body in the same response, or, with `WithSinkEnd(fileSize)`, a range that ends past the file. That is reported as `SinkFailed` with a `SinkError` wrapping `ErrNotPlaced`. Bytes past the `=ypart` range are dropped and reported by the size check.
+- uuencoded responses are never sent to the sink. uu carries no offset for a part to be placed at, so every part would land at offset 0 and overwrite the last. They are buffered into `Response.Data` instead, as `ResponseMeta.Format` reports.
+
+`Pending` is the requests still awaiting a response, oldest first, and `ClearExpected` drops them all for a connection being reset. Both include the response currently arriving, since a request is paired as soon as its first byte shows up and a connection mid-article is not idle.
+
+The request queue is the one part of a Decoder that is safe to use from another goroutine, so a sender can call `Expect` while a receiver is in `Next`, a monitor can call `Pending` to report what a connection is fetching, and a supervisor can call `ClearExpected` to reset one. `Next` itself must be called from one goroutine at a time. A response already being decoded keeps the request and sink it was paired with, so `ClearExpected` does not disturb it.
+
+Without `Expect` nothing changes, so existing callers are unaffected.
+
 #### WithStatusLineAlreadyRead
 
 WithStatusLineAlreadyRead tells the decoder that the NNTP status line has already been consumed from the reader, so it's going to assume that what remains in a multiline response.

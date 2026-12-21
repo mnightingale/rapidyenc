@@ -62,3 +62,16 @@ func TestExpectedSizeClamped(t *testing.T) {
 			"hasPart=%v partSize=%d fileSize=%d", tc.hasPart, tc.partSize, tc.fileSize)
 	}
 }
+
+// Headers routinely omit keys such as part= and pcrc32=, so a missing key must
+// not allocate; only the file name should.
+func TestYencHeaderParsingAllocations(t *testing.T) {
+	begin := []byte("=ybegin line=128 size=-1 name=unknown.bin")
+	end := []byte("=yend size=100 crc32=deadbeef")
+	allocs := testing.AllocsPerRun(1000, func() {
+		var r Response
+		r.processYencHeader(begin)
+		r.processYencHeader(end)
+	})
+	require.Equal(t, 1.0, allocs)
+}

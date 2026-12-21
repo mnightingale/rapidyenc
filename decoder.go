@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 )
 
 type Decoder struct {
@@ -11,6 +12,47 @@ type Decoder struct {
 	rb                 readBuffer
 	statusLineConsumed bool // Has the caller already consumed the status line; if so trust that it is a multiline response
 	dataFunc           func() []byte
+	scratch            []byte // decode target when a response is streamed to a sink instead of buffered
+
+	// Guards the request queue, which is the only state a second goroutine
+	// touches: a sender calling Expect, a monitor calling Pending, a supervisor
+	// calling ClearExpected. It is not held across decoding.
+	mu          sync.Mutex
+	pending     []pendingRequest // requests sent, responses not yet decoded
+	inFlight    any              // request whose response is being decoded now
+	hasInFlight bool             // inFlight is set; a request may itself be nil
+}
+
+// A request that has been sent and whose response has not been decoded yet.
+//
+// Held in the Decoder so a response cannot be paired with the wrong request. A queue
+// kept alongside by the caller can fall out of step, and the damage that does is
+// silent: one article's bytes written into another article's file at a plausible
+// offset.
+type pendingRequest struct {
+	request any
+	sink    io.WriterAt // written at the offset the headers declare
+	sinkEnd int64       // nothing is written at or past this position when above 0
+}
+
+// ExpectOption configures a request recorded with Expect.
+type ExpectOption struct {
+	sinkEnd int64
+}
+
+// WithSinkEnd bounds the sink to end bytes, the size of the file an io.WriterAt is
+// writing, so a header cannot direct writes past it. A body whose =ypart range ends
+// past end is not written at all, and no write reaches end or beyond.
+func WithSinkEnd(end int64) ExpectOption {
+	return ExpectOption{sinkEnd: end}
+}
+
+// decodeScratch returns a reusable buffer of exactly n bytes to decode into.
+func (d *Decoder) decodeScratch(n int) []byte {
+	if cap(d.scratch) < n {
+		d.scratch = make([]byte, n)
+	}
+	return d.scratch[:n]
 }
 
 type DecoderOption func(d *Decoder)
@@ -48,20 +90,157 @@ func WithDataFunc(dataFunc func() []byte) DecoderOption {
 	}
 }
 
+// Expect records that a request has been sent so its response can be paired with it.
+// Calls must be in the order the requests were sent; the response is paired with the
+// oldest unanswered request and returned as Response.Request.
+//
+// sink is where the decoded body goes, or nil to collect it into Response.Data as
+// usual. The body is written at the offset the yEnc headers declare, so parts fetched
+// out of order on separate connections each land in the right place, and
+// Response.Data is left nil. Sequential adapts an io.Writer for a body with no
+// meaningful offset.
+//
+// Bodies larger than the read buffer are written in pieces. A failed write does not
+// abort the response: the rest of it still has to be read or the connection is left
+// mid-article, so the body is discarded and the failure reported as
+// Response.SinkFailed and Response.SinkError once the response completes.
+//
+// A body is not written when the headers give it no safe place in the sink: an
+// =ypart without a valid range, a range that ends past WithSinkEnd, or a second body
+// in the same response. That is reported as a failed write, with a SinkError that
+// wraps ErrNotPlaced.
+//
+// uuencoded responses carry no offset for a part to be placed at, so a sink is
+// ignored for those and Response.Data is populated as usual.
+func (d *Decoder) Expect(request any, sink io.WriterAt, opts ...ExpectOption) {
+	pending := pendingRequest{request: request, sink: sink}
+	for _, opt := range opts {
+		if opt.sinkEnd != 0 {
+			pending.sinkEnd = opt.sinkEnd
+		}
+	}
+
+	d.mu.Lock()
+	d.pending = append(d.pending, pending)
+	d.mu.Unlock()
+}
+
+// Sequential adapts w to a sink for Expect, for a body with no meaningful offset
+// such as an XZVER or XZHDR response, or a destination that cannot seek. Writes must
+// start at 0 and each continue where the last ended; any other offset fails with
+// ErrNotSequential and nothing reaches w. Use one per request.
+func Sequential(w io.Writer) io.WriterAt {
+	return &sequential{w: w}
+}
+
+type sequential struct {
+	w    io.Writer
+	next int64
+}
+
+func (s *sequential) WriteAt(p []byte, off int64) (int, error) {
+	if off != s.next {
+		return 0, fmt.Errorf("[rapidyenc] write at %d, expected %d: %w", off, s.next, ErrNotSequential)
+	}
+	n, err := s.w.Write(p)
+	s.next += int64(n)
+	return n, err
+}
+
+// ClearExpected forgets every request still awaiting a response, for a connection
+// being reset. A response already being decoded keeps the request and sink it was
+// paired with.
+func (d *Decoder) ClearExpected() {
+	d.mu.Lock()
+	clear(d.pending)
+	d.pending = d.pending[:0]
+	d.mu.Unlock()
+}
+
+// Expected is how many requests recorded with Expect have not been answered yet,
+// including the one whose response is arriving now. Counting only unpaired requests
+// would report a pipelined connection as idle while it is still receiving, because
+// the request is paired as soon as the first byte of its response shows up.
+func (d *Decoder) Expected() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if d.hasInFlight {
+		return len(d.pending) + 1
+	}
+
+	return len(d.pending)
+}
+
+// Pending is the requests still awaiting a response, oldest first, including the one
+// whose response is arriving now. A caller needs these to say what a connection is
+// fetching and to hand the outstanding articles back to its own queue when a
+// connection is reset.
+func (d *Decoder) Pending() []any {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	requests := make([]any, 0, len(d.pending)+1)
+	if d.hasInFlight {
+		requests = append(requests, d.inFlight)
+	}
+	for _, pending := range d.pending {
+		requests = append(requests, pending.request)
+	}
+
+	return requests
+}
+
 var (
 	ErrDataMissing    = errors.New("no binary data")
 	ErrDataCorruption = errors.New("data corruption detected") // io.EOF or ".\r\n" reached before =yend
 	ErrCrcMismatch    = errors.New("crc32 mismatch")
-	// ErrBodyTooLarge is returned, wrapped, for a yEnc body larger than 10 MiB.
+	// ErrBodyTooLarge is returned, wrapped, for a yEnc body larger than 10 MiB
+	// decoded into Response.Data. A body streamed to a sink is not limited.
 	// The body is discarded and the response is read to its end, so the next
 	// response can still be decoded.
 	ErrBodyTooLarge = fmt.Errorf("body too large: %w", ErrDataCorruption)
+	// ErrNotPlaced is wrapped by Response.SinkError when the headers give a body no
+	// safe place in the sink, so none of it was written.
+	ErrNotPlaced = errors.New("body has no safe place in the sink")
+	// ErrNotSequential is wrapped by Response.SinkError when a sink made by
+	// Sequential is given a body that does not start at 0 and run in order.
+	ErrNotSequential = errors.New("sequential sink written out of order")
 )
+
+// pair gives response the oldest unanswered request. Responses come back in the
+// order the requests went out, so that request is the one it answers.
+func (d *Decoder) pair(response *Response) {
+	d.mu.Lock()
+	if len(d.pending) > 0 {
+		pending := d.pending[0]
+		// Shifted down so the backing array is reused; the queue is only as
+		// deep as the pipeline
+		n := copy(d.pending, d.pending[1:])
+		d.pending[n] = pendingRequest{} // the backing array outlives the entry
+		d.pending = d.pending[:n]
+		d.inFlight = pending.request
+		d.hasInFlight = true
+		response.Request = pending.request
+		response.sink = pending.sink
+		response.sinkEnd = pending.sinkEnd
+	}
+	d.mu.Unlock()
+}
 
 // Next reads from r until a complete response is decoded.
 // If r is a net.Conn, the caller is responsible for settings deadlines.
 func (d *Decoder) Next() (*Response, error) {
 	response := &Response{}
+
+	d.pair(response)
+
+	defer func() {
+		d.mu.Lock()
+		d.inFlight = nil
+		d.hasInFlight = false
+		d.mu.Unlock()
+	}()
 
 	if err := d.rb.feedUntilDone(d, d.r, response); err != nil {
 		if !response.eof && errors.Is(err, io.EOF) {
