@@ -70,6 +70,7 @@ func FuzzDecoder(f *testing.F) {
 	f.Add([]byte("begin 644 file\r\n#86)C\r\n`\r\nend\r\n.\r\n"), true, uint16(1))
 	f.Add([]byte("101 Capability list:\r\nVERSION 2\r\n.\r\n"), false, uint16(10))
 	f.Add([]byte("430 No such article\r\n"), false, uint16(100))
+	f.Add([]byte{}, false, uint16(0))
 	if uu, err := os.ReadFile("testdata/logo_full.uu"); err == nil {
 		f.Add(append(uu, ".\r\n"...), true, uint16(512))
 	}
@@ -91,7 +92,8 @@ func FuzzDecoder(f *testing.F) {
 				}
 			}
 			if err != nil {
-				if errors.Is(err, io.ErrUnexpectedEOF) {
+				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+					// The reader ended, between responses or inside one.
 					return
 				}
 				// A response error leaves the stream positioned for the next one.

@@ -293,30 +293,30 @@ const (
 	FormatUU
 )
 
-// State is the current Decoder State, the values refer to the previously seen
-// characters in the stream, which influence how some sequences need to be handled.
+// decodeState is where a body decoder is in the stream: the values refer to the
+// previously seen characters, which influence how some sequences need to be handled.
 //
 // The shorthands represent:
 // CR (\r), LF (\n), EQ (=), DT (.)
-type State int
+type decodeState int
 
 const (
-	StateCRLF State = iota
-	StateEQ
-	StateCR
-	StateNone
-	StateCRLFDT
-	StateCRLFDTCR
-	StateCRLFEQ // may actually be "\r\n.=" in raw Decoder
+	stateCRLF decodeState = iota
+	stateEQ
+	stateCR
+	stateNone
+	stateCRLFDT
+	stateCRLFDTCR
+	stateCRLFEQ // may actually be "\r\n.=" in raw Decoder
 )
 
-// End is the State for incremental decoding, whether the end of the yEnc data was reached
-type End int
+// decodeEnd is whether incremental decoding reached the end of the yEnc data
+type decodeEnd int
 
 const (
-	EndNone    End = iota // end not reached
-	EndControl            // \r\n=y sequence found, src points to byte after 'y'
-	EndArticle            // \r\n.\r\n sequence found, src points to byte after last '\n'
+	endNone    decodeEnd = iota // end not reached
+	endControl                  // \r\n=y sequence found, src points to byte after 'y'
+	endArticle                  // \r\n.\r\n sequence found, src points to byte after last '\n'
 )
 
 var (

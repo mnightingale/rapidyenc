@@ -6,6 +6,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/stretchr/testify/require"
 )
@@ -144,4 +145,33 @@ func TestEmptySecondBody(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []byte("a"), resp.Data)
 	requireFollowUp(t, dec)
+}
+
+// Data starts with room for 1024 bytes when there is no =ypart, so after 1023
+// bytes the next line's "=" has room for one decoded byte.
+func TestEscapeWithOneByteOfRoom(t *testing.T) {
+	head := "222 0 <e@x>\r\n=ybegin line=128 size=%d name=e\r\n" + strings.Repeat("\x8b", 1023) + "\r\n"
+	cases := []struct {
+		name, article string
+		want          []byte
+	}{
+		{"escape", fmt.Sprintf(head, 1124) + "=J" + strings.Repeat("\x8b", 100) + "\r\n=yend size=1124\r\n.\r\n",
+			append(append(bytes.Repeat([]byte("a"), 1023), 0xe0), bytes.Repeat([]byte("a"), 100)...)},
+		{"yend", fmt.Sprintf(head, 1023) + "=yend size=1023\r\n.\r\n", bytes.Repeat([]byte("a"), 1023)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			readers := map[string]io.Reader{
+				"whole":    strings.NewReader(tc.article + followUp),
+				"one byte": iotest.OneByteReader(strings.NewReader(tc.article + followUp)),
+			}
+			for name, r := range readers {
+				dec := NewDecoder(r)
+				resp, err := dec.Next()
+				require.NoError(t, err, name)
+				require.Equal(t, tc.want, resp.Data, name)
+				requireFollowUp(t, dec, name)
+			}
+		})
+	}
 }

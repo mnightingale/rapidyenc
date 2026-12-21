@@ -1,8 +1,8 @@
 package rapidyenc
 
-func decodeGeneric(dest, src []byte, state State) (nSrc int, decoded []byte, pState State, end End, err error) {
+func decodeGeneric(dest, src []byte, state decodeState) (nSrc int, decoded []byte, pState decodeState, end decodeEnd, err error) {
 	if len(src) < 1 {
-		return 0, nil, state, EndNone, nil
+		return 0, nil, state, endNone, nil
 	}
 
 	dotUnstuffing := true
@@ -10,7 +10,7 @@ func decodeGeneric(dest, src []byte, state State) (nSrc int, decoded []byte, pSt
 	pos := 0
 	write := 0
 
-	checkEnd := func(s State) bool {
+	checkEnd := func(s decodeState) bool {
 		if pos >= length {
 			state = s
 			return true
@@ -19,28 +19,28 @@ func decodeGeneric(dest, src []byte, state State) (nSrc int, decoded []byte, pSt
 	}
 
 	switch state {
-	case StateCRLF:
-		goto StateCRLF
-	case StateEQ:
-		goto StateEQ
-	case StateCR:
-		goto StateCR
-	case StateNone:
+	case stateCRLF:
+		goto stateCRLF
+	case stateEQ:
+		goto stateEQ
+	case stateCR:
+		goto stateCR
+	case stateNone:
 		goto done
-	case StateCRLFDT:
-		goto StateCRLFDT
-	case StateCRLFDTCR:
-		goto StateCRLFDTCR
-	case StateCRLFEQ:
-		goto StateCRLFEQ
+	case stateCRLFDT:
+		goto stateCRLFDT
+	case stateCRLFDTCR:
+		goto stateCRLFDTCR
+	case stateCRLFEQ:
+		goto stateCRLFEQ
 	}
 
-StateCRLFEQ:
+stateCRLFEQ:
 	if src[pos] == 'y' {
-		state = StateNone
-		return pos + 1, dest[:write], state, EndControl, nil
+		state = stateNone
+		return pos + 1, dest[:write], state, endControl, nil
 	}
-StateEQ:
+stateEQ:
 	{
 		c := src[pos]
 		dest[write] = c - 42 - 64
@@ -49,57 +49,57 @@ StateEQ:
 		if c != '\r' {
 			goto done
 		}
-		if ok := checkEnd(StateCR); ok {
-			return pos, dest[:write], state, EndNone, nil
+		if ok := checkEnd(stateCR); ok {
+			return pos, dest[:write], state, endNone, nil
 		}
 	}
-StateCR:
+stateCR:
 	if src[pos] != '\n' {
 		goto done
 	}
 	pos++
-	if ok := checkEnd(StateCRLF); ok {
-		return pos, dest[:write], state, EndNone, nil
+	if ok := checkEnd(stateCRLF); ok {
+		return pos, dest[:write], state, endNone, nil
 	}
-StateCRLF:
+stateCRLF:
 	if dotUnstuffing && src[pos] == '.' {
 		pos++
-		if ok := checkEnd(StateCRLFDT); ok {
-			return pos, dest[:write], state, EndNone, nil
+		if ok := checkEnd(stateCRLFDT); ok {
+			return pos, dest[:write], state, endNone, nil
 		}
 	} else if src[pos] == '=' {
 		pos++
-		if ok := checkEnd(StateCRLFEQ); ok {
-			return pos, dest[:write], state, EndNone, nil
+		if ok := checkEnd(stateCRLFEQ); ok {
+			return pos, dest[:write], state, endNone, nil
 		}
-		goto StateCRLFEQ
+		goto stateCRLFEQ
 	} else {
 		goto done
 	}
-StateCRLFDT:
+stateCRLFDT:
 	if dotUnstuffing && src[pos] == '\r' {
 		pos++
-		if ok := checkEnd(StateCRLFDTCR); ok {
-			return pos, dest[:write], state, EndNone, nil
+		if ok := checkEnd(stateCRLFDTCR); ok {
+			return pos, dest[:write], state, endNone, nil
 		}
 	} else if dotUnstuffing && src[pos] == '=' {
 		pos++
-		if ok := checkEnd(StateCRLFEQ); ok {
-			return pos, dest[:write], state, EndNone, nil
+		if ok := checkEnd(stateCRLFEQ); ok {
+			return pos, dest[:write], state, endNone, nil
 		}
-		goto StateCRLFEQ
+		goto stateCRLFEQ
 	} else {
 		goto done
 	}
-StateCRLFDTCR:
+stateCRLFDTCR:
 	if src[pos] == '\n' {
 		if dotUnstuffing {
-			state = StateCRLF
-			return pos + 1, dest[:write], state, EndArticle, nil
+			state = stateCRLF
+			return pos + 1, dest[:write], state, endArticle, nil
 		} else {
 			pos++
-			checkEnd(StateCRLF)
-			goto StateCRLF
+			checkEnd(stateCRLF)
+			goto stateCRLF
 		}
 	}
 
@@ -111,28 +111,28 @@ done:
 			if src[pos+1] == '\n' {
 				if dotUnstuffing && src[pos+2] == '.' {
 					pos += 3
-					if ok := checkEnd(StateCRLFDT); ok {
-						return pos, dest[:write], state, EndNone, nil
+					if ok := checkEnd(stateCRLFDT); ok {
+						return pos, dest[:write], state, endNone, nil
 					}
 					switch src[pos] {
 					case '\r':
 						pos++
-						if ok := checkEnd(StateCRLFDTCR); ok {
-							return pos, dest[:write], state, EndNone, nil
+						if ok := checkEnd(stateCRLFDTCR); ok {
+							return pos, dest[:write], state, endNone, nil
 						}
 						if src[pos] == '\n' {
-							state = StateCRLF
-							return pos + 1, dest[:write], state, EndArticle, nil
+							state = stateCRLF
+							return pos + 1, dest[:write], state, endArticle, nil
 						}
 						pos--
 					case '=':
 						pos++
-						if ok := checkEnd(StateCRLFEQ); ok {
-							return pos, dest[:write], state, EndNone, nil
+						if ok := checkEnd(stateCRLFEQ); ok {
+							return pos, dest[:write], state, endNone, nil
 						}
 						if src[pos] == 'y' {
-							state = StateNone
-							return pos + 1, dest[:write], state, EndControl, nil
+							state = stateNone
+							return pos + 1, dest[:write], state, endControl, nil
 						}
 						c := src[pos]
 						dest[write] = c - 42 - 64
@@ -146,12 +146,12 @@ done:
 					}
 				} else if src[pos+2] == '=' {
 					pos += 3
-					if ok := checkEnd(StateCRLFEQ); ok {
-						return pos, dest[:write], state, EndNone, nil
+					if ok := checkEnd(stateCRLFEQ); ok {
+						return pos, dest[:write], state, endNone, nil
 					}
 					if src[pos] == 'y' {
-						state = StateNone
-						return pos + 1, dest[:write], state, EndControl, nil
+						state = stateNone
+						return pos + 1, dest[:write], state, endControl, nil
 					}
 					c := src[pos]
 					dest[write] = c - 42 - 64
@@ -178,7 +178,7 @@ done:
 		}
 	}
 
-	state = StateNone
+	state = stateNone
 
 	// 2nd last char
 	if pos == length-2 {
@@ -186,8 +186,8 @@ done:
 		switch c {
 		case '\r':
 			if src[pos+1] == '\n' {
-				state = StateCRLF
-				return length, dest[:write], state, EndNone, nil
+				state = stateCRLF
+				return length, dest[:write], state, endNone, nil
 			}
 			fallthrough
 		case '\n':
@@ -216,15 +216,15 @@ done:
 		} else {
 			switch c {
 			case '=':
-				state = StateEQ
+				state = stateEQ
 			case '\r':
-				state = StateCR
+				state = stateCR
 			default:
-				state = StateNone
+				state = stateNone
 			}
 		}
 		pos++
 	}
 
-	return pos, dest[:write], state, EndNone, nil
+	return pos, dest[:write], state, endNone, nil
 }

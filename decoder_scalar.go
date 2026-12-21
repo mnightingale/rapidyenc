@@ -7,6 +7,6 @@ func DecodeKernel() string {
 	return "generic"
 }
 
-func decodeIncremental(dst, src []byte, state State) (int, []byte, State, End, error) {
+func decodeIncremental(dst, src []byte, state decodeState) (int, []byte, decodeState, decodeEnd, error) {
 	return decodeGeneric(dst, src, state)
 }
