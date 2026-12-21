@@ -66,3 +66,62 @@ jobs:
         uses: test-summary/action@v2
         with:
           paths: "unit-tests-*.xml"
+
+  # Runs the no-cgo SIMD tests on an emulated Ice Lake server CPU (AVX-512
+  # VBMI2) under Intel SDE, so the VBMI2 decode kernel is tested without
+  # AVX-512 hardware.
+  test-sde:
+    name: Test (ubuntu-latest - no-cgo-simd - SDE icx)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    env:
+      CGO_ENABLED: 0
+      GOEXPERIMENT: simd
+      # Go's async preemption signals crash the runtime under SDE's binary
+      # instrumentation; the tests don't need them.
+      GODEBUG: asyncpreemptoff=1
+      # The kernel the emulated CPU must select. Set to VBMI2 once the VBMI2
+      # decode kernel lands.
+      RAPIDYENC_WANT_DECODE_KERNEL: AVX2
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27'
+
+      # Pinned to v7.0. The action checks the tarball against a SHA-256 it pins
+      # per version; for 10.17.0 (lin) that is
+      # 3e09681a4580a9385fb9446b949797ac2a36478aa0af6486ccab96481361035c,
+      # the same as Intel's own download of
+      # sde-external-10.17.0-2026-12-02-lin.tar.xz.
+      - name: Set up Intel SDE
+        uses: petarpetrovt/setup-sde@88f87005bd9adf38850e3393f7cd7484f88c1859 # v7.0
+        with:
+          sdeVersion: 10.17.0
+
+      # go test -exec runs each test binary under SDE on an emulated Ice Lake
+      # server CPU.
+      - name: Choose emulated CPU
+        run: echo "SDE_EXEC=$SDE_PATH/sde64 -icx --" >> "$GITHUB_ENV"
+
+      # The full run below uses --format pkgname, which hides t.Logf output.
+      - name: Check selected decode kernel
+        run: go test -count=1 -v -run '^TestDecodeKernelIsExpected$' -exec "$SDE_EXEC" .
+
+      - name: Run tests
+        run: |
+          go run gotest.tools/gotestsum@latest \
+            --junitfile unit-tests-sde-icx.xml \
+            --format pkgname \
+            -- -count=1 -exec "$SDE_EXEC" ./...
+
+      - name: Test Summary
+        if: always()
+        uses: test-summary/action@v2
+        with:
+          paths: "unit-tests-sde-icx.xml"
