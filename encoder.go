@@ -20,6 +20,7 @@ type Encoder struct {
 	processed  int64
 
 	buf     []byte
+	readBuf []byte
 	endByte []byte
 
 	writeMu sync.Mutex
@@ -94,6 +95,45 @@ func (e *Encoder) Write(p []byte) (n int, err error) {
 	e.writeMu.Lock()
 	defer e.writeMu.Unlock()
 
+	return e.write(p)
+}
+
+const readFromSize = 32 * 1024
+
+// ReadFrom reads from r until EOF or error, encoding the data as [Encoder.Write]
+// would, using a buffer the [Encoder] keeps across calls and resets. It
+// implements [io.ReaderFrom], so [io.Copy] does not allocate its own buffer.
+// Writes and Close block until ReadFrom returns.
+func (e *Encoder) ReadFrom(r io.Reader) (n int64, err error) {
+	e.writeMu.Lock()
+	defer e.writeMu.Unlock()
+
+	if e.w == nil {
+		return 0, errWriterNil
+	}
+
+	if e.readBuf == nil {
+		e.readBuf = make([]byte, readFromSize)
+	}
+
+	for {
+		nr, rerr := r.Read(e.readBuf)
+		if nr > 0 {
+			n += int64(nr)
+			if _, err := e.write(e.readBuf[:nr]); err != nil {
+				return n, err
+			}
+		}
+		if rerr == io.EOF {
+			return n, nil
+		}
+		if rerr != nil {
+			return n, rerr
+		}
+	}
+}
+
+func (e *Encoder) write(p []byte) (n int, err error) {
 	if e.w == nil {
 		return 0, errWriterNil
 	}
