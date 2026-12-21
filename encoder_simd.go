@@ -2,13 +2,18 @@
 
 package rapidyenc
 
+// blockEncoder is a SIMD encode kernel. It encodes as much of src into dest as
+// it can in whole vectors, starting at column, and returns how many bytes it
+// consumed and wrote and the column the next byte starts at.
+type blockEncoder func(lineSize, column int, src, dest []byte) (consumed, written, col int)
+
 func encodeSIMD(
 	lineSize int,
 	colOffset *int,
 	src []byte,
 	dest []byte,
 	doEnd bool,
-	kernel func(lineSize int, colOffset *int, src []byte, dest []byte) (int, int),
+	kernel blockEncoder,
 ) []byte {
 	length := len(src)
 	if length < 1 {
@@ -25,7 +30,8 @@ func encodeSIMD(
 		return encodeGeneric(lineSize, colOffset, src, dest, doEnd)
 	}
 
-	consumed, written := kernel(lineSize, colOffset, src, dest)
+	consumed, written, col := kernel(lineSize, *colOffset, src, dest)
+	*colOffset = col
 
 	if consumed >= length {
 		// no tail for encodeGeneric, so apply its trailing whitespace escape here

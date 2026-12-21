@@ -131,10 +131,10 @@ func encStore(v archsimd.Uint8x16, base unsafe.Pointer, off int) {
 	v.StoreArray((*[16]uint8)(unsafe.Add(base, off)))
 }
 
-func encodeNEON(lineSize int, colOffset *int, src []byte, dest []byte) (int, int) {
+func encodeNEON(lineSize, column int, src, dest []byte) (consumed, written, col int) {
 	length := len(src)
 	if length <= encInputOffset || lineSize < encVecSize*4 {
-		return 0, 0
+		return 0, 0, column
 	}
 	if len(dest) < maxLength(length, lineSize) {
 		panic("rapidyenc: encode destination too small")
@@ -146,7 +146,7 @@ func encodeNEON(lineSize int, colOffset *int, src []byte, dest []byte) (int, int
 	srcP := unsafe.Pointer(&src[0])
 	destP := unsafe.Pointer(&dest[0])
 	lineSizeOffset := -lineSize + 32
-	col := *colOffset - lineSize + 1
+	col = column - lineSize + 1
 
 	if col == -lineSize+1 {
 		c := src[pos]
@@ -297,8 +297,7 @@ func encodeNEON(lineSize int, colOffset *int, src []byte, dest []byte) (int, int
 		pos, p, col = encodeEOLHandlePre(srcP, pos, destP, p, lineSizeOffset)
 	}
 
-	*colOffset = col + lineSize - 1
-	return pos, p
+	return pos, p, col + lineSize - 1
 }
 
 // encodeEOLHandlePre writes the last character of the line, the CRLF, and the
