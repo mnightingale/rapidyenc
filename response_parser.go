@@ -355,8 +355,11 @@ func (p *responseParser) rejectSink(reason string) {
 }
 
 // placeSink decides, once per response, where in the sink the body goes and how
-// far it may run, from the headers seen before its first byte.
+// far it may run, from the headers seen before the body starts.
 func (p *responseParser) placeSink() {
+	if !p.hasSink() || p.sinkPlaced {
+		return
+	}
 	p.sinkPlaced = true
 	p.sinkLimit = -1
 
@@ -388,9 +391,6 @@ func (p *responseParser) placeSink() {
 // one, so one failed write would cost the whole connection instead of one article.
 // The response is read to its end with the body discarded instead.
 func (p *responseParser) writeSink(decoded []byte) {
-	if !p.sinkPlaced {
-		p.placeSink()
-	}
 	if p.r.SinkFailed {
 		return
 	}
@@ -601,6 +601,9 @@ func (p *responseParser) processYencHeader(line []byte) {
 			p.r.Metadata.PartSize = p.r.Metadata.FileSize
 		}
 		p.r.Metadata.TotalParts, _ = extractInt(line, []byte(" total="))
+		if p.body {
+			p.placeSink()
+		}
 	} else if bytes.HasPrefix(line, []byte("=ypart ")) {
 		// =ypart signals start of body data in multi-part files
 		if p.hasPart {
@@ -620,6 +623,7 @@ func (p *responseParser) processYencHeader(line []byte) {
 			p.r.Metadata.PartSize = end - p.r.Metadata.Offset
 			p.partValid = begin >= 1
 		}
+		p.placeSink()
 	} else if bytes.HasPrefix(line, []byte("=yend ")) {
 		p.hasEnd = true
 		line = line[len("=yend"):]

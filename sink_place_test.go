@@ -1,6 +1,7 @@
 package rapidyenc
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -37,40 +38,42 @@ func TestSinkPlacesPartAtItsRange(t *testing.T) {
 
 func TestSinkRejectsUnplaceableBodies(t *testing.T) {
 	cases := map[string]struct {
-		article string
+		headers string
 		opts    []ExpectOption
 	}{
 		"begin below 1": {
-			article: partArticle("=ybegin part=2 line=128 size=1000 name=f\r\n=ypart begin=0 end=100\r\n", 100),
+			headers: "=ybegin part=2 line=128 size=1000 name=f\r\n=ypart begin=0 end=100\r\n",
 		},
 		"end before begin": {
-			article: partArticle("=ybegin part=2 line=128 size=1000 name=f\r\n=ypart begin=501 end=400\r\n", 100),
+			headers: "=ybegin part=2 line=128 size=1000 name=f\r\n=ypart begin=501 end=400\r\n",
 		},
 		"no begin or end": {
-			article: partArticle("=ybegin part=2 line=128 size=1000 name=f\r\n=ypart \r\n", 100),
+			headers: "=ybegin part=2 line=128 size=1000 name=f\r\n=ypart \r\n",
 		},
 		"range past the end of the sink": {
-			article: partArticle("=ybegin part=2 line=128 size=1000 name=f\r\n=ypart begin=951 end=1050\r\n", 100),
+			headers: "=ybegin part=2 line=128 size=1000 name=f\r\n=ypart begin=951 end=1050\r\n",
 			opts:    []ExpectOption{WithSinkEnd(1000)},
 		},
 		"single part larger than the sink": {
-			article: partArticle("=ybegin line=128 size=100 name=f\r\n", 100),
+			headers: "=ybegin line=128 size=100 name=f\r\n",
 			opts:    []ExpectOption{WithSinkEnd(50)},
 		},
 	}
 
 	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			sink := new(recordingWriterAt)
-			dec := NewDecoder(strings.NewReader(tc.article + followUp))
-			dec.Expect("request", sink, tc.opts...)
+		for _, size := range []int{100, 0} {
+			t.Run(fmt.Sprintf("%s/%d bytes", name, size), func(t *testing.T) {
+				sink := new(recordingWriterAt)
+				dec := NewDecoder(strings.NewReader(partArticle(tc.headers, size) + followUp))
+				dec.Expect("request", sink, tc.opts...)
 
-			resp, _ := dec.Next()
-			require.True(t, resp.SinkFailed)
-			require.ErrorIs(t, resp.SinkError, ErrNotPlaced)
-			require.Zero(t, sink.writes)
-			requireFollowUp(t, dec)
-		})
+				resp, _ := dec.Next()
+				require.True(t, resp.SinkFailed)
+				require.ErrorIs(t, resp.SinkError, ErrNotPlaced)
+				require.Zero(t, sink.writes)
+				requireFollowUp(t, dec)
+			})
+		}
 	}
 }
 
