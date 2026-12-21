@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"sync"
 )
 
@@ -19,6 +20,7 @@ type Encoder struct {
 	processed  int64
 
 	buf     []byte
+	readBuf []byte
 	endByte []byte
 
 	writeMu sync.Mutex
@@ -93,6 +95,45 @@ func (e *Encoder) Write(p []byte) (n int, err error) {
 	e.writeMu.Lock()
 	defer e.writeMu.Unlock()
 
+	return e.write(p)
+}
+
+const readFromSize = 32 * 1024
+
+// ReadFrom reads from r until EOF or error, encoding the data as [Encoder.Write]
+// would, using a buffer the [Encoder] keeps across calls and resets. It
+// implements [io.ReaderFrom], so [io.Copy] does not allocate its own buffer.
+// Writes and Close block until ReadFrom returns.
+func (e *Encoder) ReadFrom(r io.Reader) (n int64, err error) {
+	e.writeMu.Lock()
+	defer e.writeMu.Unlock()
+
+	if e.w == nil {
+		return 0, errWriterNil
+	}
+
+	if e.readBuf == nil {
+		e.readBuf = make([]byte, readFromSize)
+	}
+
+	for {
+		nr, rerr := r.Read(e.readBuf)
+		if nr > 0 {
+			n += int64(nr)
+			if _, err := e.write(e.readBuf[:nr]); err != nil {
+				return n, err
+			}
+		}
+		if rerr == io.EOF {
+			return n, nil
+		}
+		if rerr != nil {
+			return n, rerr
+		}
+	}
+}
+
+func (e *Encoder) write(p []byte) (n int, err error) {
 	if e.w == nil {
 		return 0, errWriterNil
 	}
@@ -160,17 +201,28 @@ func (e *Encoder) Close() error {
 	}
 	defer func() { e.w = nil }()
 
+	b := e.buf[:0]
 	if len(e.endByte) > 0 {
-		if _, err := e.w.Write([]byte{'=', e.endByte[0] + 64}); err != nil {
+		b = append(b, '=', e.endByte[0]+64)
+	}
+	if !e.raw {
+		b = append(b, "\r\n=yend size="...)
+		b = strconv.AppendInt(b, e.m.PartSize, 10)
+		b = append(b, " part="...)
+		b = strconv.AppendInt(b, e.m.PartNumber, 10)
+		b = append(b, " pcrc32="...)
+		b = appendHex32(b, e.crc)
+		b = append(b, "\r\n"...)
+	}
+	e.keepBuf(b)
+
+	if len(b) > 0 {
+		if _, err := e.w.Write(b); err != nil {
 			return err
 		}
 	}
 
 	if !e.raw {
-		if _, err := fmt.Fprintf(e.w, "\r\n=yend size=%d part=%d pcrc32=%08x\r\n", e.m.PartSize, e.m.PartNumber, e.crc); err != nil {
-			return err
-		}
-
 		if e.processed != e.m.PartSize {
 			return fmt.Errorf(
 				"[rapidyenc] encode header has part size %d but actually encoded %d bytes",
@@ -188,11 +240,40 @@ func (e *Encoder) writeHeader() (int, error) {
 	}
 
 	e.hWritten = true
-	return fmt.Fprintf(
-		e.w,
-		"=ybegin part=%d total=%d line=%d size=%d name=%s\r\n=ypart begin=%d end=%d\r\n",
-		e.m.PartNumber, e.m.TotalParts, e.lineLength, e.m.FileSize, e.m.FileName, e.m.Begin(), e.m.End(),
-	)
+
+	b := append(e.buf[:0], "=ybegin part="...)
+	b = strconv.AppendInt(b, e.m.PartNumber, 10)
+	b = append(b, " total="...)
+	b = strconv.AppendInt(b, e.m.TotalParts, 10)
+	b = append(b, " line="...)
+	b = strconv.AppendInt(b, int64(e.lineLength), 10)
+	b = append(b, " size="...)
+	b = strconv.AppendInt(b, e.m.FileSize, 10)
+	b = append(b, " name="...)
+	b = append(b, e.m.FileName...)
+	b = append(b, "\r\n=ypart begin="...)
+	b = strconv.AppendInt(b, e.m.Begin(), 10)
+	b = append(b, " end="...)
+	b = strconv.AppendInt(b, e.m.End(), 10)
+	b = append(b, "\r\n"...)
+	e.keepBuf(b)
+
+	return e.w.Write(b)
+}
+
+// keepBuf keeps b's backing array as e.buf when appending to e.buf grew it.
+func (e *Encoder) keepBuf(b []byte) {
+	if cap(b) > cap(e.buf) {
+		e.buf = b[:cap(b)]
+	}
+}
+
+func appendHex32(b []byte, v uint32) []byte {
+	const digits = "0123456789abcdef"
+	for shift := 28; shift >= 0; shift -= 4 {
+		b = append(b, digits[v>>shift&0xf])
+	}
+	return b
 }
 
 // maxLength returns the maximum possible length of yEnc encoded output given the length of the unencoded data and line length.

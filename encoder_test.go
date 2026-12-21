@@ -129,6 +129,63 @@ func TestEncoderResetRestoresLinePosition(t *testing.T) {
 	require.Equal(t, fresh.Bytes(), reused.Bytes())
 }
 
+func TestEncoderReadFromMatchesWrite(t *testing.T) {
+	for _, size := range []int{1, 127, 128, 32*1024 - 1, 32 * 1024, 100_000} {
+		payload := make([]byte, size)
+		_, err := rand.Read(payload)
+		require.NoError(t, err)
+		meta := Meta{
+			FileName:   "filename",
+			FileSize:   int64(size),
+			PartSize:   int64(size),
+			PartNumber: 1,
+			TotalParts: 1,
+		}
+
+		var written bytes.Buffer
+		enc, err := NewEncoder(&written, meta)
+		require.NoError(t, err)
+		_, err = enc.Write(payload)
+		require.NoError(t, err)
+		require.NoError(t, enc.Close())
+
+		var read bytes.Buffer
+		enc, err = NewEncoder(&read, meta)
+		require.NoError(t, err)
+		n, err := io.Copy(enc, struct{ io.Reader }{bytes.NewReader(payload)})
+		require.NoError(t, err)
+		require.Equal(t, int64(size), n)
+		require.NoError(t, enc.Close())
+
+		require.Equal(t, written.Bytes(), read.Bytes(), "size=%d", size)
+	}
+}
+
+func TestEncoderReadFromNoAllocs(t *testing.T) {
+	payload := make([]byte, 256*1024)
+	src := bytes.NewReader(payload)
+	r := io.Reader(struct{ io.Reader }{src})
+	meta := Meta{
+		FileName:   "filename",
+		FileSize:   int64(len(payload)),
+		PartSize:   int64(len(payload)),
+		PartNumber: 1,
+		TotalParts: 1,
+	}
+	enc, err := NewEncoder(io.Discard, meta)
+	require.NoError(t, err)
+
+	run := func() {
+		src.Reset(payload)
+		_ = enc.Reset(io.Discard, meta)
+		_, _ = io.Copy(enc, r)
+		_ = enc.Close()
+	}
+	run()
+
+	require.Zero(t, testing.AllocsPerRun(10, run))
+}
+
 func BenchmarkEncoder(b *testing.B) {
 	raw := make([]byte, 1024*1024)
 	_, err := rand.Read(raw)
@@ -137,7 +194,8 @@ func BenchmarkEncoder(b *testing.B) {
 	// A bytes.Reader would be copied with WriteTo, handing the encoder the
 	// whole payload in one Write. Hide it so io.Copy uses its own buffer, as
 	// it would when streaming from a file or a connection.
-	r := struct{ io.Reader }{bytes.NewReader(raw)}
+	src := bytes.NewReader(raw)
+	r := io.Reader(struct{ io.Reader }{src})
 
 	meta := Meta{
 		FileName:   "filename",
@@ -157,7 +215,7 @@ func BenchmarkEncoder(b *testing.B) {
 		require.NoError(b, err)
 		err = enc.Close()
 		require.NoError(b, err)
-		_, err = r.Reader.(*bytes.Reader).Seek(0, io.SeekStart)
+		_, err = src.Seek(0, io.SeekStart)
 		require.NoError(b, err)
 		enc.Reset(io.Discard, meta)
 	}
