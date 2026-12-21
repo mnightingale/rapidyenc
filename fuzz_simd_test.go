@@ -12,7 +12,9 @@ func FuzzDecodeSIMDMatchesGeneric(f *testing.F) {
 	f.Add(bytes.Repeat([]byte("\r\n..\r\n===="), 30), uint8(5), uint8(4))
 
 	f.Fuzz(func(t *testing.T, src []byte, offset, state uint8) {
-		checkDecode(t, src, int(offset%64), decodeStates[int(state)%len(decodeStates)])
+		for _, k := range availableKernels(decodeKernels) {
+			checkDecode(t, k, src, int(offset%64), decodeStates[int(state)%len(decodeStates)])
+		}
 	})
 }
 
@@ -23,6 +25,8 @@ func FuzzEncodeSIMDMatchesGeneric(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, src []byte, lineSize, startCol uint8, doEnd bool) {
 		ls := int(lineSize) + 1
-		checkEncode(t, ls, int(startCol)%ls, src, doEnd)
+		for _, k := range availableKernels(encodeKernels) {
+			checkEncode(t, k, ls, int(startCol)%ls, src, doEnd)
+		}
 	})
 }

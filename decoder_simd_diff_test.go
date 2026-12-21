@@ -81,10 +81,12 @@ func decodeAll(t *testing.T, fn func(dst, src []byte, state State) (int, []byte,
 	}
 }
 
-func checkDecode(t *testing.T, src []byte, offset int, state State) bool {
+func checkDecode(t *testing.T, k *kernel[blockDecoder], src []byte, offset int, state State) bool {
 	t.Helper()
 	want := decodeAll(t, decodeGeneric, src, offset, state)
-	got := decodeAll(t, decodeIncremental, src, offset, state)
+	got := decodeAll(t, func(dst, src []byte, state State) (int, []byte, State, End, error) {
+		return decodeWith(k, dst, src, state)
+	}, src, offset, state)
 	if want.equal(got) {
 		return true
 	}
@@ -92,24 +94,26 @@ func checkDecode(t *testing.T, src []byte, offset int, state State) bool {
 	for diff < len(want.out) && diff < len(got.out) && want.out[diff] == got.out[diff] {
 		diff++
 	}
-	t.Errorf("mismatch (offset=%d state=%v), first differing output byte at %d\n src=%q\n generic: n=%d state=%v end=%v out(%d)=%q\n simd:    n=%d state=%v end=%v out(%d)=%q",
-		offset, state, diff, src,
+	t.Errorf("%s mismatch (offset=%d state=%v), first differing output byte at %d\n src=%q\n generic: n=%d state=%v end=%v out(%d)=%q\n simd:    n=%d state=%v end=%v out(%d)=%q",
+		k.name, offset, state, diff, src,
 		want.n, want.state, want.end, len(want.out), want.out,
 		got.n, got.state, got.end, len(got.out), got.out)
 	return false
 }
 
 func TestDecodeSIMDMatchesGeneric(t *testing.T) {
-	rnd := rand.New(rand.NewSource(1))
-	for _, size := range []int{129, 130, 135, 150, 200, 256, 300, 512, 1000, 4096} {
-		for iter := 0; iter < 500; iter++ {
-			src := randYenc(rnd, size)
-			injectSequences(rnd, src)
-			if !checkDecode(t, src, rnd.Intn(64), decodeStates[rnd.Intn(len(decodeStates))]) {
-				t.Fatalf("stopping after first mismatch at size=%d iter=%d", size, iter)
+	eachKernel(t, decodeKernels, func(t *testing.T, k *kernel[blockDecoder]) {
+		rnd := rand.New(rand.NewSource(1))
+		for _, size := range []int{129, 130, 135, 150, 200, 256, 300, 512, 1000, 4096} {
+			for iter := 0; iter < 500; iter++ {
+				src := randYenc(rnd, size)
+				injectSequences(rnd, src)
+				if !checkDecode(t, k, src, rnd.Intn(64), decodeStates[rnd.Intn(len(decodeStates))]) {
+					t.Fatalf("stopping after first mismatch at size=%d iter=%d", size, iter)
+				}
 			}
 		}
-	}
+	})
 }
 
 // TestDecodeSIMDBoundaries walks each interesting sequence past every vector
@@ -120,17 +124,19 @@ func TestDecodeSIMDBoundaries(t *testing.T) {
 		"\r\n.", "\r\n.\r\n", "\r\n=y", "\r\n.=y", "\r\n..", "=y", "=\r\n", "====", "==", "=",
 		"\r\n.=A", "\r\n.\r", "\r\n.\n", "\r\n\r\n.\r\n",
 	}
-	for _, seq := range seqs {
-		for _, state := range []State{StateNone, StateCRLF, StateCR} {
-			for pos := 0; pos < 140; pos++ {
-				src := bytes.Repeat([]byte("A"), 200)
-				copy(src[pos:], seq)
-				for offset := 0; offset < 64; offset += 7 {
-					if !checkDecode(t, src, offset, state) {
-						t.Fatalf("stopping: seq=%q pos=%d", seq, pos)
+	eachKernel(t, decodeKernels, func(t *testing.T, k *kernel[blockDecoder]) {
+		for _, seq := range seqs {
+			for _, state := range []State{StateNone, StateCRLF, StateCR} {
+				for pos := 0; pos < 140; pos++ {
+					src := bytes.Repeat([]byte("A"), 200)
+					copy(src[pos:], seq)
+					for offset := 0; offset < 64; offset += 7 {
+						if !checkDecode(t, k, src, offset, state) {
+							t.Fatalf("stopping: seq=%q pos=%d", seq, pos)
+						}
 					}
 				}
 			}
 		}
-	}
+	})
 }
