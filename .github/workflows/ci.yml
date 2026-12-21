@@ -2,6 +2,7 @@ name: Test
 
 on:
   push:
+    branches: [master]
     paths-ignore:
       - 'rapidyenc/**'
       - 'src/**'
@@ -9,6 +10,10 @@ on:
     paths-ignore:
       - 'rapidyenc/**'
       - 'src/**'
+
+concurrency:
+  group: test-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
