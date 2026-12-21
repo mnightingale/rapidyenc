@@ -20,11 +20,12 @@ Experimental support using [simd/archsimd](https://pkg.go.dev/simd/archsimd) is 
 
 Both the encoder and decoder are ported from the reference implementations:
 
-| Platform          | Kernel                          |
-|-------------------|---------------------------------|
-| `amd64` with AVX2 | AVX2                            |
-| `arm64`           | NEON                            |
-| anything else     | generic scalar, and much slower |
+| Platform                   | Kernel                          |
+|----------------------------|---------------------------------|
+| `amd64` with AVX-512 VBMI2 | VBMI2 decoder, AVX2 encoder     |
+| `amd64` with AVX2          | AVX2                            |
+| `arm64`                    | NEON                            |
+| anything else              | generic scalar, and much slower |
 
 Requires Go 1.27, built with:
 
