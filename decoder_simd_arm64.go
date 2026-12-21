@@ -7,34 +7,16 @@ import (
 	"unsafe"
 )
 
-var (
-	compactLUT [32768][16]byte
-	// decodeBlocks is the SIMD kernel decodeIncremental uses.
-	decodeBlocks blockDecoder = decodeNEON
-)
-
-func init() {
-	const tableSize = 16
-	for i := range compactLUT {
-		k := i
-		p := 0
-		for j := range tableSize {
-			if (k & 1) == 0 {
-				compactLUT[i][p] = byte(j)
-				p++
-			}
-			k >>= 1
-		}
-		for ; p < tableSize; p++ {
-			compactLUT[i][p] = 0x80
-		}
-	}
-
-	decoderKernel = "NEON"
-}
-
-func decodeIncremental(dest, src []byte, state State) (nSrc int, decoded []byte, pState State, end End, err error) {
-	return decodeSIMD(64, dest, src, state, decodeBlocks)
+// archDecodeKernels are the arm64 decode kernels.
+func archDecodeKernels() []*kernel[blockDecoder] {
+	return []*kernel[blockDecoder]{{
+		name: "NEON",
+		setup: func() {
+			buildCompactLUT()
+			initNEONDecoder()
+		},
+		blocks: decodeNEON,
+	}}
 }
 
 var (
@@ -49,7 +31,8 @@ var (
 	unescapeLut                                                                    archsimd.Uint8x16
 )
 
-func init() {
+// initNEONDecoder builds the vector constants decodeNEON reads.
+func initNEONDecoder() {
 	broadcastEscapeFirst = archsimd.LoadUint8x16([]byte{
 		42 + 64, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42,
 	})
@@ -81,11 +64,6 @@ func init() {
 }
 
 // must match the constants decodeSIMD is compiled with
-const (
-	isRaw     = true
-	searchEnd = true
-)
-
 func decodeNEON(dest, src []byte, escFirst uint64, nextMask uint16) (int, int, uint64, uint16) {
 	if len(dest) < len(src) {
 		panic("slice y is shorter than slice x")

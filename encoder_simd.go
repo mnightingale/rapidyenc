@@ -1,6 +1,29 @@
-//go:build !cgo && goexperiment.simd
+//go:build !cgo && goexperiment.simd && (amd64 || arm64)
 
 package rapidyenc
+
+var (
+	// encodeKernels lists the encode kernels for this architecture, best first.
+	encodeKernels      = append(archEncodeKernels(), &kernel[blockEncoder]{name: "generic"})
+	encodeKernelActive = chooseKernel(encodeKernels)
+)
+
+// EncodeKernel returns the name of the implementation being used for encode operations
+func EncodeKernel() string {
+	return encodeKernelActive.name
+}
+
+func encodeIncremental(lineSize int, colOffset *int, src []byte, dest []byte, doEnd bool) []byte {
+	return encodeWith(encodeKernelActive, lineSize, colOffset, src, dest, doEnd)
+}
+
+// encodeWith encodes as encodeIncremental does, with kernel k.
+func encodeWith(k *kernel[blockEncoder], lineSize int, colOffset *int, src []byte, dest []byte, doEnd bool) []byte {
+	if k.blocks == nil {
+		return encodeGeneric(lineSize, colOffset, src, dest, doEnd)
+	}
+	return encodeSIMD(lineSize, colOffset, src, dest, doEnd, k.blocks)
+}
 
 // blockEncoder is a SIMD encode kernel. It encodes as much of src into dest as
 // it can in whole vectors, starting at column, and returns how many bytes it

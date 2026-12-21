@@ -7,23 +7,14 @@ import (
 	"simd/archsimd"
 )
 
-var (
-	encodeIncremental func(lineSize int, colOffset *int, src []byte, dest []byte, doEnd bool) []byte
-)
-
-func init() {
-	if archsimd.X86.AVX2() {
-		initAVX2Encoder()
-		encodeIncremental = encodeAVX2
-		encoderKernel = "AVX2"
-	} else {
-		encodeIncremental = encodeGeneric
-		encoderKernel = "generic"
-	}
-}
-
-func encodeAVX2(lineSize int, colOffset *int, src []byte, dest []byte, doEnd bool) []byte {
-	return encodeSIMD(lineSize, colOffset, src, dest, doEnd, encodeSIMDAVX2)
+// archEncodeKernels are the amd64 encode kernels.
+func archEncodeKernels() []*kernel[blockEncoder] {
+	return []*kernel[blockEncoder]{{
+		name:      "AVX2",
+		supported: archsimd.X86.AVX2,
+		setup:     initAVX2Encoder,
+		blocks:    encodeSIMDAVX2,
+	}}
 }
 
 var (

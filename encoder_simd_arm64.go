@@ -35,7 +35,17 @@ var (
 	encClearFirstBit            archsimd.Uint8x16
 )
 
-func init() {
+// archEncodeKernels are the arm64 encode kernels.
+func archEncodeKernels() []*kernel[blockEncoder] {
+	return []*kernel[blockEncoder]{{
+		name:   "NEON",
+		setup:  initNEONEncoder,
+		blocks: encodeNEON,
+	}}
+}
+
+// initNEONEncoder builds the tables and vector constants encodeNEON reads.
+func initNEONEncoder() {
 	for i := range encShufLUT {
 		k := i
 		expand := uint16(0)
@@ -90,12 +100,6 @@ func init() {
 	broadcast16 = archsimd.BroadcastUint8x16(16)
 	broadcast32 = archsimd.BroadcastUint8x16(32)
 	encClearFirstBit = archsimd.LoadUint8x16([]byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
-
-	encoderKernel = "NEON"
-}
-
-func encodeIncremental(lineSize int, colOffset *int, src []byte, dest []byte, doEnd bool) []byte {
-	return encodeSIMD(lineSize, colOffset, src, dest, doEnd, encodeNEON)
 }
 
 // encSpecialChars marks \0, \n, \r and = in data, which is already offset by 42.

@@ -33,7 +33,7 @@ func checkKernelProgress(t *testing.T, src []byte) bool {
 	for offset := 0; offset < 64; offset += 5 {
 		in := place(src, offset)
 		dest := make([]byte, len(in))
-		consumed, produced, _, _ := decodeBlocks(dest, in, 0, 0)
+		consumed, produced, _, _ := decodeKernelActive.blocks(dest, in, 0, 0)
 		if consumed < len(in)-kernelMaxTail {
 			t.Errorf("%s kernel consumed %d of %d bytes (offset=%d), want at least %d\n src=%q",
 				DecodeKernel(), consumed, len(in), offset, len(in)-kernelMaxTail, src)
@@ -54,7 +54,7 @@ func checkKernelProgress(t *testing.T, src []byte) bool {
 
 func skipWithoutKernel(t *testing.T) {
 	t.Helper()
-	if decodeBlocks == nil {
+	if decodeKernelActive.blocks == nil {
 		t.Skipf("no SIMD decode kernel on this CPU (%s)", DecodeKernel())
 	}
 }
