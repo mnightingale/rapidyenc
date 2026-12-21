@@ -8,19 +8,20 @@ import (
 )
 
 type Decoder struct {
-	r                  io.Reader
-	rb                 readBuffer
-	statusLineConsumed bool // Has the caller already consumed the status line; if so trust that it is a multiline response
-	dataFunc           func() []byte
-	scratch            []byte // decode target when a response is streamed to a sink instead of buffered
+	r        io.Reader
+	rb       readBuffer
+	settings decodeSettings
 
 	// Guards the request queue, which is the only state a second goroutine
 	// touches: a sender calling Expect, a monitor calling Pending, a supervisor
 	// calling ClearExpected. It is not held across decoding.
-	mu          sync.Mutex
-	pending     []pendingRequest // requests sent, responses not yet decoded
-	inFlight    any              // request whose response is being decoded now
-	hasInFlight bool             // inFlight is set; a request may itself be nil
+	mu             sync.Mutex
+	pending        []pendingRequest // requests sent, responses not yet decoded
+	inFlight       any              // request whose response is being decoded now, or was cut short
+	hasInFlight    bool             // inFlight is set; a request may itself be nil
+	inFlightFailed bool             // a stream error cut the in-flight response short
+
+	streamErr error // returned by every Next after a stream error
 }
 
 // A request that has been sent and whose response has not been decoded yet.
@@ -47,12 +48,19 @@ func WithSinkEnd(end int64) ExpectOption {
 	return ExpectOption{sinkEnd: end}
 }
 
+// decodeSettings are what a Response needs from its connection while it decodes.
+type decodeSettings struct {
+	statusLineConsumed bool // Has the caller already consumed the status line; if so trust that it is a multiline response
+	dataFunc           func() []byte
+	scratch            []byte // decode target when a response is streamed to a sink instead of buffered
+}
+
 // decodeScratch returns a reusable buffer of exactly n bytes to decode into.
-func (d *Decoder) decodeScratch(n int) []byte {
-	if cap(d.scratch) < n {
-		d.scratch = make([]byte, n)
+func (s *decodeSettings) decodeScratch(n int) []byte {
+	if cap(s.scratch) < n {
+		s.scratch = make([]byte, n)
 	}
-	return d.scratch[:n]
+	return s.scratch[:n]
 }
 
 type DecoderOption func(d *Decoder)
@@ -71,7 +79,7 @@ func NewDecoder(r io.Reader, opts ...DecoderOption) *Decoder {
 // the caller has already consumed the first line of the response
 func WithStatusLineAlreadyRead() DecoderOption {
 	return func(d *Decoder) {
-		d.statusLineConsumed = true
+		d.settings.statusLineConsumed = true
 	}
 }
 
@@ -86,7 +94,7 @@ func WithBufferSize(size int) DecoderOption {
 // reduce GC pressure
 func WithDataFunc(dataFunc func() []byte) DecoderOption {
 	return func(d *Decoder) {
-		d.dataFunc = dataFunc
+		d.settings.dataFunc = dataFunc
 	}
 }
 
@@ -148,12 +156,17 @@ func (s *sequential) WriteAt(p []byte, off int64) (int, error) {
 }
 
 // ClearExpected forgets every request still awaiting a response, for a connection
-// being reset. A response already being decoded keeps the request and sink it was
-// paired with.
+// being reset, including one whose response a stream error cut short. A response
+// already being decoded keeps the request and sink it was paired with.
 func (d *Decoder) ClearExpected() {
 	d.mu.Lock()
 	clear(d.pending)
 	d.pending = d.pending[:0]
+	if d.inFlightFailed {
+		d.inFlight = nil
+		d.hasInFlight = false
+		d.inFlightFailed = false
+	}
 	d.mu.Unlock()
 }
 
@@ -230,29 +243,43 @@ func (d *Decoder) pair(response *Response) {
 
 // Next reads from r until a complete response is decoded.
 // If r is a net.Conn, the caller is responsible for settings deadlines.
+//
+// An error about the content of a finished response, such as a CRC mismatch, is
+// returned with the response, and the next call goes on to the next response.
+// Any other error leaves the connection out of step: it is returned, with the
+// response so far when one had started, and every later call returns it again
+// without reading. The request that response answers stays in Pending until
+// ClearExpected. A reader that ends between responses gives io.EOF, and one that
+// ends inside a response gives io.ErrUnexpectedEOF.
 func (d *Decoder) Next() (*Response, error) {
+	if d.streamErr != nil {
+		return nil, d.streamErr
+	}
+
 	response := &Response{}
+	started, err := d.readResponse(response)
 
-	d.pair(response)
-
-	defer func() {
+	if response.eof {
 		d.mu.Lock()
 		d.inFlight = nil
 		d.hasInFlight = false
 		d.mu.Unlock()
-	}()
-
-	if err := d.rb.feedUntilDone(d, d.r, response); err != nil {
-		if !response.eof && errors.Is(err, io.EOF) {
-			// r return EOF but end of NNTP response was not reached
-			return nil, io.ErrUnexpectedEOF
-		}
-		if !errors.Is(err, io.EOF) {
-			return response, err
-		}
+		return response, err
 	}
 
-	return response, nil
+	if !started {
+		response = nil
+	} else {
+		d.mu.Lock()
+		d.inFlightFailed = d.hasInFlight
+		d.mu.Unlock()
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+	}
+	d.streamErr = err
+
+	return response, err
 }
 
 type Format int
@@ -292,3 +319,56 @@ const (
 var (
 	errDestinationTooSmall = errors.New("destination must be at least the length of source")
 )
+
+// maxEmptyReads is how many reads in a row may return no data and no error before
+// the reader is taken to be stuck, as in bufio.
+const maxEmptyReads = 100
+
+// readResponse reads from d.r and feeds response until it is complete. Bytes a
+// read returns are always fed before the error that came with them is acted on.
+// The response is paired with its request when its first byte is available;
+// started reports whether that happened.
+func (d *Decoder) readResponse(response *Response) (started bool, err error) {
+	rb := &d.rb
+	rb.init()
+
+	var readErr error
+	empty := 0
+	for {
+		if rb.start < rb.end {
+			if !started {
+				started = true
+				d.pair(response)
+			}
+			consumed, done, err := response.feed(&d.settings, rb.window())
+			rb.advance(consumed)
+			if err != nil {
+				return started, err
+			}
+			if done {
+				return started, nil
+			}
+			if consumed > 0 && rb.start < rb.end {
+				continue
+			}
+			// Keep what is left of a partial line at the front so the next read
+			// appends to it.
+			rb.compact()
+		}
+
+		if readErr != nil {
+			return started, readErr
+		}
+
+		var n int
+		n, readErr = rb.readMore(d.r)
+		if n == 0 && readErr == nil {
+			empty++
+			if empty == maxEmptyReads {
+				return started, io.ErrNoProgress
+			}
+			continue
+		}
+		empty = 0
+	}
+}
