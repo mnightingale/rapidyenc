@@ -80,10 +80,13 @@ func TestExpectedSizeClamped(t *testing.T) {
 func TestYencHeaderParsingAllocations(t *testing.T) {
 	begin := []byte("=ybegin line=128 size=-1 name=unknown.bin")
 	end := []byte("=yend size=100 crc32=deadbeef")
+	var response Response
+	var settings decodeSettings
+	var p responseParser
 	allocs := testing.AllocsPerRun(1000, func() {
-		var r Response
-		r.processYencHeader(begin)
-		r.processYencHeader(end)
+		p.reset(&response, &settings)
+		p.processYencHeader(begin)
+		p.processYencHeader(end)
 	})
 	require.Equal(t, 1.0, allocs)
 }
