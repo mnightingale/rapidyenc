@@ -298,45 +298,49 @@ var (
 	errDestinationTooSmall = errors.New("destination must be at least the length of source")
 )
 
-// readResponse reads from d.r and feeds response until it is complete.
+// maxEmptyReads is how many reads in a row may return no data and no error before
+// the reader is taken to be stuck, as in bufio.
+const maxEmptyReads = 100
+
+// readResponse reads from d.r and feeds response until it is complete. Bytes a
+// read returns are always fed before the error that came with them is acted on.
 func (d *Decoder) readResponse(response *Response) error {
 	rb := &d.rb
 	rb.init()
 
+	var readErr error
+	empty := 0
 	for {
-		// Ensure we have some bytes to feed.
-		if rb.start == rb.end {
-			rb.start, rb.end = 0, 0
-			if _, err := rb.readMore(d.r); err != nil {
+		if rb.start < rb.end {
+			consumed, done, err := response.feed(&d.settings, rb.window())
+			rb.advance(consumed)
+			if err != nil {
 				return err
 			}
-		}
-
-		consumed, done, err := response.feed(&d.settings, rb.window())
-		if consumed > 0 {
-			rb.advance(consumed)
-		}
-		if err != nil {
-			return err
-		}
-		if done {
-			return nil
-		}
-
-		// Progress was made, so decode what is left before waiting on the reader.
-		if consumed > 0 && rb.start < rb.end {
-			continue
-		}
-
-		// Need more data.
-		// If decoder couldn't consume anything but we have buffered bytes,
-		// compact them to the start so the next read appends contiguously.
-		if consumed == 0 && (rb.end-rb.start) > 0 {
+			if done {
+				return nil
+			}
+			if consumed > 0 && rb.start < rb.end {
+				continue
+			}
+			// Keep what is left of a partial line at the front so the next read
+			// appends to it.
 			rb.compact()
 		}
 
-		if _, err := rb.readMore(d.r); err != nil {
-			return err
+		if readErr != nil {
+			return readErr
 		}
+
+		var n int
+		n, readErr = rb.readMore(d.r)
+		if n == 0 && readErr == nil {
+			empty++
+			if empty == maxEmptyReads {
+				return io.ErrNoProgress
+			}
+			continue
+		}
+		empty = 0
 	}
 }
