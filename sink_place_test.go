@@ -118,3 +118,37 @@ func TestSequentialSinkStopsAtSinkEnd(t *testing.T) {
 	require.Equal(t, strings.Repeat("a", 200), out.String())
 	requireFollowUp(t, dec)
 }
+
+// A single-part =ybegin fixes the sink at offset 0; a following =ypart must not
+// write at offset 0 while Metadata reports the =ypart offset.
+func TestSinkRejectsConflictingYpartAfterSinglePartBegin(t *testing.T) {
+	t.Run("missing part attribute", func(t *testing.T) {
+		sink := new(recordingWriterAt)
+		article := partArticle("=ybegin line=128 size=1000 name=f\r\n=ypart begin=501 end=600\r\n", 100)
+		dec := NewDecoder(strings.NewReader(article + followUp))
+		dec.Expect("request", sink, WithSinkEnd(1000))
+
+		resp, err := dec.Next()
+		require.NoError(t, err)
+		require.True(t, resp.SinkFailed)
+		require.ErrorIs(t, resp.SinkError, ErrNotPlaced)
+		require.Zero(t, sink.writes)
+		requireFollowUp(t, dec)
+	})
+
+	t.Run("second body after yend", func(t *testing.T) {
+		first := partArticle("=ybegin line=128 size=100 name=f\r\n", 100)
+		second := strings.TrimPrefix(partArticle("=ypart begin=501 end=600\r\n", 100), "222 0 <p@x>\r\n")
+		article := strings.TrimSuffix(first, ".\r\n") + second
+
+		sink := new(recordingWriterAt)
+		dec := NewDecoder(strings.NewReader(article + followUp))
+		dec.Expect("request", sink, WithSinkEnd(1000))
+
+		resp, _ := dec.Next()
+		require.True(t, resp.SinkFailed)
+		require.ErrorIs(t, resp.SinkError, ErrNotPlaced)
+		require.Equal(t, int64(100), sink.max, "nothing of the second body may be written")
+		requireFollowUp(t, dec)
+	})
+}
