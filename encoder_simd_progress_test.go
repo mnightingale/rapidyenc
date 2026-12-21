@@ -21,8 +21,11 @@ import (
 const encodeKernelMaxTail = 3 * 64
 
 // checkEncodeKernelProgress runs kernel k over src and fails if it stops more
-// than encodeKernelMaxTail bytes short of the end, or if what it wrote or the
-// column it ended at differ from encodeGeneric over the same bytes.
+// than encodeKernelMaxTail bytes short of the end, or if finishing from where
+// it stopped with encodeGeneric does not give what encodeGeneric gives for all
+// of src. A kernel may end a line as soon as it is full, where encodeGeneric
+// waits for the next byte, so its output alone can differ from encodeGeneric's
+// over the same bytes.
 func checkEncodeKernelProgress(t *testing.T, k *kernel[blockEncoder], lineSize, startCol int, src []byte) bool {
 	t.Helper()
 	dest := make([]byte, maxLength(len(src), lineSize))
@@ -33,10 +36,13 @@ func checkEncodeKernelProgress(t *testing.T, k *kernel[blockEncoder], lineSize, 
 		return false
 	}
 
+	rest := encodeGeneric(lineSize, &col, src[consumed:], make([]byte, maxLength(len(src)-consumed, lineSize)), false)
+	got := append(dest[:written:written], rest...)
+
 	wantCol := startCol
-	want := encodeGeneric(lineSize, &wantCol, src[:consumed], make([]byte, maxLength(consumed, lineSize)), false)
-	if !bytes.Equal(dest[:written], want) || col != wantCol {
-		t.Errorf("%s kernel output differs from generic over the %d bytes it consumed (lineSize=%d startCol=%d)\n col=%d want %d",
+	want := encodeGeneric(lineSize, &wantCol, src, make([]byte, maxLength(len(src), lineSize)), false)
+	if !bytes.Equal(got, want) || col != wantCol {
+		t.Errorf("%s kernel output, finished by generic after the %d bytes it consumed, differs from generic (lineSize=%d startCol=%d)\n col=%d want %d",
 			k.name, consumed, lineSize, startCol, col, wantCol)
 		return false
 	}
