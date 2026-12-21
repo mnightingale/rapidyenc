@@ -7,12 +7,19 @@ import (
 	"unsafe"
 )
 
+// blockDecoder is a SIMD decode kernel. It decodes whole 64-byte blocks of src
+// into dest, carrying the escape and dot-stuffing state in escFirst and
+// nextMask, and stops at an end sequence or before the bytes it can't read
+// ahead into. It returns how many bytes it consumed and produced, then the
+// escFirst and nextMask to carry into the next call.
+type blockDecoder func(dest, src []byte, escFirst uint64, nextMask uint16) (int, int, uint64, uint16)
+
 func decodeSIMD(
 	width int,
 	dest []byte,
 	src []byte,
 	state State,
-	kernel func(dest, src []byte, escFirst uint64, nextMask uint16) (int, int, uint64, uint16),
+	kernel blockDecoder,
 ) (nSrc int, decoded []byte, pState State, end End, err error) {
 	const dotUnstuffing = true
 	const searchEnd = true
