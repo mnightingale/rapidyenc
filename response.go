@@ -104,57 +104,55 @@ func (r *Response) decode(s *decodeSettings, buf []byte) (read int, err error) {
 		}
 	}
 
-	// Line by line processing
-	if !r.body {
-		var line []byte
-		var found bool
-		for {
-			if line, buf, found = bytes.Cut(buf, []byte("\r\n")); !found {
-				break
-			}
-			read += len(line) + 2
+	// Line by line processing; a uuencoded body is decoded a line at a time too
+	var line []byte
+	var found bool
+	for {
+		if line, buf, found = bytes.Cut(buf, []byte("\r\n")); !found {
+			break
+		}
+		read += len(line) + 2
 
-			if bytes.Equal(line, []byte(".")) {
-				r.eof = true
-				break
-			}
+		if bytes.Equal(line, []byte(".")) {
+			r.eof = true
+			break
+		}
 
-			if r.Metadata.Format == FormatUnknown {
-				if !s.statusLineConsumed && r.Metadata.StatusCode == 0 && len(line) >= 3 {
-					r.Metadata.Message = string(line)
-					r.Metadata.StatusCode, err = strconv.Atoi(string(line[:3]))
-					if err != nil || !isMultiline(r.Metadata.StatusCode) {
-						r.eof = true
-						break
-					}
-					continue
+		if r.Metadata.Format == FormatUnknown {
+			if !s.statusLineConsumed && r.Metadata.StatusCode == 0 && len(line) >= 3 {
+				r.Metadata.Message = string(line)
+				r.Metadata.StatusCode, err = strconv.Atoi(string(line[:3]))
+				if err != nil || !isMultiline(r.Metadata.StatusCode) {
+					r.eof = true
+					break
 				}
-				r.detectFormat(s, line)
+				continue
 			}
+			r.detectFormat(s, line)
+		}
 
-			switch r.Metadata.Format {
-			case FormatUnknown:
-				r.Metadata.Lines = append(r.Metadata.Lines, string(line))
-			case FormatYenc:
-				r.processYencHeader(line)
-				if r.body {
-					n, err := r.decodeYenc(s, buf)
-					read += int(n)
-					buf = buf[n:]
-					if err != nil {
-						return read, err
-					}
-					if r.body || r.eof {
-						// Still decoding (need more data), or the article ended
-						return read, nil
-					}
-					// =ypart was encountered, switch to body decoding
-				}
-			case FormatUU:
-				err := r.decodeUU(line)
+		switch r.Metadata.Format {
+		case FormatUnknown:
+			r.Metadata.Lines = append(r.Metadata.Lines, string(line))
+		case FormatYenc:
+			r.processYencHeader(line)
+			if r.body {
+				n, err := r.decodeYenc(s, buf)
+				read += int(n)
+				buf = buf[n:]
 				if err != nil {
 					return read, err
 				}
+				if r.body || r.eof {
+					// Still decoding (need more data), or the article ended
+					return read, nil
+				}
+				// =ypart was encountered, switch to body decoding
+			}
+		case FormatUU:
+			err := r.decodeUU(line)
+			if err != nil {
+				return read, err
 			}
 		}
 	}
