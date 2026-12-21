@@ -98,3 +98,37 @@ func TestEncodeSIMDSplitMatchesWhole(t *testing.T) {
 		})
 	})
 }
+
+// TestEncodeSIMDEndsOnLineEnd sweeps input lengths and starting columns over
+// input dense with escapes, so that some calls end exactly on the last
+// character of a line. The kernel must leave that line's break to
+// what follows, as the generic encoder does.
+func TestEncodeSIMDEndsOnLineEnd(t *testing.T) {
+	eachSIMDKernel(t, encodeKernels, func(t *testing.T, k *kernel[blockEncoder]) {
+		rnd := rand.New(rand.NewSource(1))
+		specials := []byte{214, 214 + '\r', 214 + '\n', '=' - 42}
+		random := make([]byte, 400)
+		for i := range random {
+			if rnd.Intn(2) == 0 {
+				random[i] = specials[rnd.Intn(len(specials))]
+			} else {
+				random[i] = byte(rnd.Intn(256))
+			}
+		}
+		inputs := [][]byte{random, bytes.Repeat([]byte("\xd6\xe3\xe0\x130000"), 50)}
+		for _, src := range inputs {
+			for _, lineSize := range []int{64, 96, 128} {
+				for size := 129; size <= 320; size++ {
+					for startCol := 0; startCol < lineSize; startCol++ {
+						// start at different points in the input, so its
+						// escapes fall in different places
+						off := startCol % 8
+						if !checkEncode(t, k, lineSize, startCol, src[off:off+size], false) {
+							t.Fatalf("stopping: lineSize=%d size=%d startCol=%d off=%d", lineSize, size, startCol, off)
+						}
+					}
+				}
+			}
+		}
+	})
+}
