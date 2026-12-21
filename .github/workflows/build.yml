@@ -8,6 +8,10 @@ on:
       - '.github/workflows/build.yml'
       - 'Makefile'
 
+concurrency:
+  group: build
+  cancel-in-progress: false
+
 jobs:
   build_macos:
     name: Build macOS
