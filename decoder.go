@@ -8,11 +8,9 @@ import (
 )
 
 type Decoder struct {
-	r                  io.Reader
-	rb                 readBuffer
-	statusLineConsumed bool // Has the caller already consumed the status line; if so trust that it is a multiline response
-	dataFunc           func() []byte
-	scratch            []byte // decode target when a response is streamed to a sink instead of buffered
+	r        io.Reader
+	rb       readBuffer
+	settings decodeSettings
 
 	// Guards the request queue, which is the only state a second goroutine
 	// touches: a sender calling Expect, a monitor calling Pending, a supervisor
@@ -47,12 +45,19 @@ func WithSinkEnd(end int64) ExpectOption {
 	return ExpectOption{sinkEnd: end}
 }
 
+// decodeSettings are what a Response needs from its connection while it decodes.
+type decodeSettings struct {
+	statusLineConsumed bool // Has the caller already consumed the status line; if so trust that it is a multiline response
+	dataFunc           func() []byte
+	scratch            []byte // decode target when a response is streamed to a sink instead of buffered
+}
+
 // decodeScratch returns a reusable buffer of exactly n bytes to decode into.
-func (d *Decoder) decodeScratch(n int) []byte {
-	if cap(d.scratch) < n {
-		d.scratch = make([]byte, n)
+func (s *decodeSettings) decodeScratch(n int) []byte {
+	if cap(s.scratch) < n {
+		s.scratch = make([]byte, n)
 	}
-	return d.scratch[:n]
+	return s.scratch[:n]
 }
 
 type DecoderOption func(d *Decoder)
@@ -71,7 +76,7 @@ func NewDecoder(r io.Reader, opts ...DecoderOption) *Decoder {
 // the caller has already consumed the first line of the response
 func WithStatusLineAlreadyRead() DecoderOption {
 	return func(d *Decoder) {
-		d.statusLineConsumed = true
+		d.settings.statusLineConsumed = true
 	}
 }
 
@@ -86,7 +91,7 @@ func WithBufferSize(size int) DecoderOption {
 // reduce GC pressure
 func WithDataFunc(dataFunc func() []byte) DecoderOption {
 	return func(d *Decoder) {
-		d.dataFunc = dataFunc
+		d.settings.dataFunc = dataFunc
 	}
 }
 
@@ -242,7 +247,7 @@ func (d *Decoder) Next() (*Response, error) {
 		d.mu.Unlock()
 	}()
 
-	if err := d.rb.feedUntilDone(d, d.r, response); err != nil {
+	if err := d.readResponse(response); err != nil {
 		if !response.eof && errors.Is(err, io.EOF) {
 			// r return EOF but end of NNTP response was not reached
 			return nil, io.ErrUnexpectedEOF
@@ -292,3 +297,46 @@ const (
 var (
 	errDestinationTooSmall = errors.New("destination must be at least the length of source")
 )
+
+// readResponse reads from d.r and feeds response until it is complete.
+func (d *Decoder) readResponse(response *Response) error {
+	rb := &d.rb
+	rb.init()
+
+	for {
+		// Ensure we have some bytes to feed.
+		if rb.start == rb.end {
+			rb.start, rb.end = 0, 0
+			if _, err := rb.readMore(d.r); err != nil {
+				return err
+			}
+		}
+
+		consumed, done, err := response.feed(&d.settings, rb.window())
+		if consumed > 0 {
+			rb.advance(consumed)
+		}
+		if err != nil {
+			return err
+		}
+		if done {
+			return nil
+		}
+
+		// Progress was made, so decode what is left before waiting on the reader.
+		if consumed > 0 && rb.start < rb.end {
+			continue
+		}
+
+		// Need more data.
+		// If decoder couldn't consume anything but we have buffered bytes,
+		// compact them to the start so the next read appends contiguously.
+		if consumed == 0 && (rb.end-rb.start) > 0 {
+			rb.compact()
+		}
+
+		if _, err := rb.readMore(d.r); err != nil {
+			return err
+		}
+	}
+}

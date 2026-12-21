@@ -54,8 +54,8 @@ const nntpHDR = 225
 const nntpNewsgroups = 231
 
 // feed consumes raw NNTP protocol bytes from buf, writing any decoded payload bytes to r.Data.
-func (r *Response) feed(decoder *Decoder, buf []byte) (consumed int, done bool, err error) {
-	n, err := r.decode(decoder, buf)
+func (r *Response) feed(s *decodeSettings, buf []byte) (consumed int, done bool, err error) {
+	n, err := r.decode(s, buf)
 	r.Metadata.BytesConsumed += int64(n)
 
 	if err != nil {
@@ -91,9 +91,9 @@ func (r *Response) metaError() error {
 	return nil
 }
 
-func (r *Response) decode(decoder *Decoder, buf []byte) (read int, err error) {
+func (r *Response) decode(s *decodeSettings, buf []byte) (read int, err error) {
 	if r.body && r.Metadata.Format == FormatYenc {
-		n, err := r.decodeYenc(decoder, buf)
+		n, err := r.decodeYenc(s, buf)
 		if err != nil {
 			return int(n), err
 		}
@@ -120,7 +120,7 @@ func (r *Response) decode(decoder *Decoder, buf []byte) (read int, err error) {
 			}
 
 			if r.Metadata.Format == FormatUnknown {
-				if !decoder.statusLineConsumed && r.Metadata.StatusCode == 0 && len(line) >= 3 {
+				if !s.statusLineConsumed && r.Metadata.StatusCode == 0 && len(line) >= 3 {
 					r.Metadata.Message = string(line)
 					r.Metadata.StatusCode, err = strconv.Atoi(string(line[:3]))
 					if err != nil || !isMultiline(r.Metadata.StatusCode) {
@@ -129,7 +129,7 @@ func (r *Response) decode(decoder *Decoder, buf []byte) (read int, err error) {
 					}
 					continue
 				}
-				r.detectFormat(decoder, line)
+				r.detectFormat(s, line)
 			}
 
 			switch r.Metadata.Format {
@@ -138,7 +138,7 @@ func (r *Response) decode(decoder *Decoder, buf []byte) (read int, err error) {
 			case FormatYenc:
 				r.processYencHeader(line)
 				if r.body {
-					n, err := r.decodeYenc(decoder, buf)
+					n, err := r.decodeYenc(s, buf)
 					read += int(n)
 					buf = buf[n:]
 					if err != nil {
@@ -170,8 +170,8 @@ func (r *Response) maybeBinaryData() bool {
 		code == nntpHead // XZHDR may be yEnc encoded
 }
 
-func (r *Response) detectFormat(decoder *Decoder, line []byte) {
-	if !decoder.statusLineConsumed && !r.maybeBinaryData() {
+func (r *Response) detectFormat(s *decodeSettings, line []byte) {
+	if !s.statusLineConsumed && !r.maybeBinaryData() {
 		return
 	}
 
@@ -229,7 +229,7 @@ func (r *Response) detectFormat(decoder *Decoder, line []byte) {
 	}
 
 	// For Article responses only consider after the headers
-	if !decoder.statusLineConsumed && !(r.Metadata.StatusCode == nntpBody || (r.Metadata.StatusCode == nntpArticle && r.hasEmptyLine)) {
+	if !s.statusLineConsumed && !(r.Metadata.StatusCode == nntpBody || (r.Metadata.StatusCode == nntpArticle && r.hasEmptyLine)) {
 		return
 	}
 
@@ -330,13 +330,13 @@ func (r *Response) computeExpectedSize() int {
 // the response, so any growth beyond the decoded length is overhead the caller
 // cannot reclaim. Decoding never produces more bytes than it consumes, so
 // decodeYenc feeds the decoder no more input than r.Data has room for.
-func (r *Response) ensureData(decoder *Decoder) {
+func (r *Response) ensureData(s *decodeSettings) {
 	if r.Data != nil {
 		return
 	}
 	expected := r.computeExpectedSize()
-	if decoder.dataFunc != nil {
-		r.Data = decoder.dataFunc()[:0]
+	if s.dataFunc != nil {
+		r.Data = s.dataFunc()[:0]
 	}
 	if cap(r.Data) < expected {
 		r.Data = make([]byte, 0, expected)
@@ -456,13 +456,13 @@ func (r *Response) keep(decoded []byte) {
 // the body ends, in chunks that fit r.Data. Only the end of buf is the end
 // of the input, so the decoder state carries from one chunk to the next and
 // the adjustments for a partial "\r\n=y" are made once, after the last chunk.
-func (r *Response) decodeYenc(decoder *Decoder, buf []byte) (consumed int, err error) {
+func (r *Response) decodeYenc(s *decodeSettings, buf []byte) (consumed int, err error) {
 	if len(buf) == 0 {
 		return 0, nil
 	}
 
 	if !r.hasSink() {
-		r.ensureData(decoder)
+		r.ensureData(s)
 	}
 
 	end := EndNone
@@ -470,7 +470,7 @@ func (r *Response) decodeYenc(decoder *Decoder, buf []byte) (consumed int, err e
 		chunk := buf[consumed:]
 		var out []byte
 		if r.hasSink() {
-			out = decoder.decodeScratch(len(chunk))
+			out = s.decodeScratch(len(chunk))
 		} else {
 			if len(r.Data) == cap(r.Data) {
 				r.makeRoom()
