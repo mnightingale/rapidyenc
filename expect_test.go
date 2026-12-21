@@ -348,6 +348,24 @@ func BenchmarkUnknownSize(b *testing.B) {
 		}
 	})
 
+	b.Run("PooledData", func(b *testing.B) {
+		_, err := encoded.Seek(0, io.SeekStart)
+		require.NoError(b, err)
+
+		b.SetBytes(payload)
+		buf := make([]byte, 0, yencMaxPartSize)
+		dec := NewDecoder(encoded, WithStatusLineAlreadyRead(), WithDataFunc(func() []byte { return buf }))
+		b.ResetTimer()
+		for b.Loop() {
+			response, err := dec.Next()
+			require.NoError(b, err)
+			require.Equal(b, payload, len(response.Data))
+
+			_, err = encoded.Seek(0, io.SeekStart)
+			require.NoError(b, err)
+		}
+	})
+
 	b.Run("Sink", func(b *testing.B) {
 		_, err := encoded.Seek(0, io.SeekStart)
 		require.NoError(b, err)

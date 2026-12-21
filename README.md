@@ -121,12 +121,15 @@ Binding the destination to the request rather than picking it from the response 
 
 That the name is not known until a part has been decoded is not a problem for this. Open a file under a name you chose, give it as the sink for every part of the file, and rename it once the file is complete. `Metadata.FileName` is there to inform that decision rather than to make it, and the decoder never acts on it. One `*os.File` can be the sink for several Decoders at once, so parts arriving on different connections write into it concurrently without a lock.
 
-`Sequential(w)` adapts an `io.Writer` for a body with no meaningful offset, such as an `XZVER` or `XZHDR` response, or a destination that cannot seek. Each write must continue where the last ended from 0; a multipart body that starts elsewhere fails with `ErrNotSequential` rather than being appended in the wrong place. That is also the case a sink helps most: `Response.Data` sizes itself from the `=ypart` range, so a response without one starts at 1 KiB and doubles, allocating ~2.5x the payload. Starting larger does not help, the last doublings dominate the total. A sink is fed in read-buffer sized chunks, so nothing grows. `BenchmarkUnknownSize` decodes an 8 MiB article with `size=-1` both ways:
+`Sequential(w)` adapts an `io.Writer` for a body with no meaningful offset, such as an `XZVER` or `XZHDR` response, or a destination that cannot seek. Each write must continue where the last ended from 0; a multipart body that starts elsewhere fails with `ErrNotSequential` rather than being appended in the wrong place. That is also the case where buffering costs most: `Response.Data` sizes itself from the `=ypart` range, so a response without one starts at 1 KiB and doubles up to 10 MiB, allocating ~3x the payload. A sink is fed in read-buffer sized chunks, so nothing grows. `BenchmarkUnknownSize` decodes an 8 MiB article with `size=-1` three ways:
 
 ```
-BenchmarkUnknownSize/Data   2411261 ns/op   3479 MB/s   33523402 B/op   27 allocs/op
-BenchmarkUnknownSize/Sink   1578686 ns/op   5314 MB/s        600 B/op   15 allocs/op
+BenchmarkUnknownSize/Data         2355240 ns/op   3562 MB/s   27264504 B/op   33 allocs/op
+BenchmarkUnknownSize/PooledData   1494211 ns/op   5614 MB/s        563 B/op   14 allocs/op
+BenchmarkUnknownSize/Sink         1557197 ns/op   5387 MB/s        674 B/op   15 allocs/op
 ```
+
+The gain is from not growing a buffer, so `WithDataFunc` handing out reused 10 MiB buffers does as well. A sink does it without holding a worst-case buffer per connection, and the body goes straight to its destination rather than being copied out of `Data`.
 
 Four things to know:
 
