@@ -2,6 +2,7 @@ package rapidyenc
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -151,4 +152,32 @@ func TestSinkRejectsConflictingYpartAfterSinglePartBegin(t *testing.T) {
 		require.Equal(t, int64(100), sink.max, "nothing of the second body may be written")
 		requireFollowUp(t, dec)
 	})
+}
+
+type checkedWriterAt struct {
+	t       *testing.T
+	written int64
+}
+
+func (w *checkedWriterAt) WriteAt(p []byte, off int64) (int, error) {
+	require.GreaterOrEqual(w.t, off, int64(0), "WriteAt must not receive a negative offset")
+	w.written += int64(len(p))
+	return len(p), nil
+}
+
+// A part whose range ends at math.MaxInt64 must not overflow the sink bounds
+// check, write past PartSize, or wrap the next chunk's offset negative.
+func TestSinkBoundsCheckNoInt64Overflow(t *testing.T) {
+	article := partArticle(fmt.Sprintf("=ybegin part=1 line=128 size=100 name=f\r\n=ypart begin=%d end=%d\r\n", math.MaxInt64, math.MaxInt64), 300)
+	sink := &checkedWriterAt{t: t}
+	// Split across two reads so a second chunk would wrap pos negative without the guard.
+	mid := len(article) / 2
+	dec := NewDecoder(&chunkReader{parts: [][]byte{[]byte(article[:mid]), []byte(article[mid:] + followUp)}})
+	dec.Expect("request", sink)
+
+	resp, err := dec.Next()
+	require.ErrorIs(t, err, ErrDataCorruption)
+	require.False(t, resp.SinkFailed)
+	require.Equal(t, int64(1), sink.written)
+	requireFollowUp(t, dec)
 }

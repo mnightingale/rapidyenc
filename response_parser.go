@@ -419,15 +419,19 @@ func (p *responseParser) writeSink(decoded []byte) {
 
 	// Bytes past a part's declared end are dropped and reported by the size check;
 	// running past the end of the sink fails the write
-	pos := p.sinkBase + p.r.Metadata.BytesProduced
 	pastEnd := false
-	if p.sinkLimit >= 0 && pos+int64(len(decoded)) > p.sinkLimit {
-		decoded = decoded[:max(0, p.sinkLimit-pos)]
-		pastEnd = p.sinkLimit == p.r.sinkEnd
+	if p.sinkLimit >= 0 {
+		maxBytes := p.sinkLimit - p.sinkBase
+		allowed := max(0, maxBytes-p.r.Metadata.BytesProduced)
+		if int64(len(decoded)) > allowed {
+			decoded = decoded[:allowed]
+			pastEnd = p.sinkLimit == p.r.sinkEnd
+		}
 	}
 
 	var err error
 	if len(decoded) > 0 {
+		pos := p.sinkBase + p.r.Metadata.BytesProduced
 		_, err = p.r.sink.WriteAt(decoded, pos)
 	}
 	if err != nil {
