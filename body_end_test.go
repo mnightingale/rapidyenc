@@ -57,6 +57,7 @@ func TestSplitReadsBodyEnd(t *testing.T) {
 	}{
 		{"with yend", "222 0 <a@x>\r\n" + body + "=yend size=3\r\n.\r\n", nil},
 		{"without yend", "222 0 <a@x>\r\n" + body + ".\r\n", ErrDataCorruption},
+		{"second body", "222 0 <a@x>\r\n=ybegin line=128 size=0 name=w\r\n=yend size=0\r\n" + body + "=yend size=3\r\n.\r\n", nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -128,5 +129,19 @@ func TestUUBodyLargerThanMaxPartSize(t *testing.T) {
 	require.Empty(t, resp.Data)
 	require.LessOrEqual(t, cap(resp.Data), 2*maxBodySize)
 	require.Zero(t, resp.Metadata.BytesProduced)
+	requireFollowUp(t, dec)
+}
+
+// A body that follows another in the same response starts at the start of a
+// line, like the first: an empty one ends at its =yend.
+func TestEmptySecondBody(t *testing.T) {
+	article := "222 0 <a@x>\r\n" +
+		"=ybegin line=128 size=1 name=a\r\n\x8b\r\n=yend size=1\r\n" +
+		"=ybegin line=128 size=0 name=b\r\n=yend size=0\r\n.\r\n"
+
+	dec := NewDecoder(strings.NewReader(article + followUp))
+	resp, err := dec.Next()
+	require.NoError(t, err)
+	require.Equal(t, []byte("a"), resp.Data)
 	requireFollowUp(t, dec)
 }
