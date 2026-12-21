@@ -19,7 +19,6 @@ type ResponseMeta struct {
 	Lines         []string
 	Format        Format
 	EndSize       int64
-	TotalParts    int64
 	ExpectedCRC   uint32
 	Message       string
 	StatusCode    int

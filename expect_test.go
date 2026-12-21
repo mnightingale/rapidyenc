@@ -353,7 +353,7 @@ func BenchmarkUnknownSize(b *testing.B) {
 		require.NoError(b, err)
 
 		b.SetBytes(payload)
-		buf := make([]byte, 0, yencMaxPartSize)
+		buf := make([]byte, 0, maxBodySize)
 		dec := NewDecoder(encoded, WithStatusLineAlreadyRead(), WithDataFunc(func() []byte { return buf }))
 		b.ResetTimer()
 		for b.Loop() {
@@ -562,7 +562,7 @@ func TestExpectConcurrentDecodersOneFile(t *testing.T) {
 }
 
 func TestExpectSinkBodyLargerThanMaxPartSize(t *testing.T) {
-	size := yencMaxPartSize + 1000
+	size := maxBodySize + 1000
 	dec := NewDecoder(strings.NewReader(partArticle("=ybegin line=128 size=-1 name=f\r\n", size) + followUp))
 	out := new(bytes.Buffer)
 	dec.Expect("request", Sequential(out))

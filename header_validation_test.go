@@ -1,11 +1,26 @@
 package rapidyenc
 
 import (
-	"math"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+// yencResponse decodes a BODY response with the given yEnc header lines around a
+// one byte body. The size and CRC checks fail for most headers, so the error is
+// not checked.
+func yencResponse(t *testing.T, begin, part string) *Response {
+	t.Helper()
+	wire := "222 0 <id@host>\r\n" + begin + "\r\n"
+	if part != "" {
+		wire += part + "\r\n"
+	}
+	wire += "\x8b\r\n=yend size=1\r\n.\r\n"
+	response, _ := NewDecoder(strings.NewReader(wire)).Next()
+	require.NotNil(t, response)
+	return response
+}
 
 // =ypart begin is 1-based, so a value below 1 would place Offset before the
 // start of the file. Callers use Offset to position the part in the output.
@@ -25,41 +40,38 @@ func TestYpartBounds(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.line, func(t *testing.T) {
-			r := &Response{}
-			r.processYencHeader([]byte(tc.line))
-			require.GreaterOrEqual(t, r.Metadata.Offset, int64(0), "offset must never be negative")
-			require.Equal(t, tc.offset, r.Metadata.Offset)
-			require.Equal(t, tc.partSize, r.Metadata.PartSize)
+			response := yencResponse(t, "=ybegin part=1 total=1 line=128 size=1000 name=x", tc.line)
+			require.GreaterOrEqual(t, response.Metadata.Offset, int64(0), "offset must never be negative")
+			require.Equal(t, tc.offset, response.Metadata.Offset)
+			require.Equal(t, tc.partSize, response.Metadata.PartSize)
 		})
 	}
 }
 
 // A header size close to MaxInt64 must clamp rather than overflow the margin,
-// and only the =ypart range sizes the buffer.
+// and only the =ypart range sizes Data.
 func TestExpectedSizeClamped(t *testing.T) {
+	const multipart = "=ybegin part=1 total=1 line=128 size=1000 name=x"
 	cases := []struct {
-		hasPart  bool
-		partSize int64
-		fileSize int64
-		want     int
+		begin string
+		part  string
+		want  int
 	}{
-		{true, 100, 0, yencMinBufferSize},
-		{true, 0, 0, yencMinBufferSize},
-		{true, -1, -1, yencMinBufferSize},
-		{true, 1 << 20, 0, 1<<20 + 64},
-		{true, 1 << 40, 0, yencMaxPartSize},
-		{true, math.MaxInt64, 0, yencMaxPartSize},
-		{true, 0, math.MaxInt64, yencMinBufferSize},
-		{false, 1 << 20, 1 << 20, yencMinBufferSize},
-		{false, math.MaxInt64, math.MaxInt64, yencMinBufferSize},
+		{multipart, "=ypart begin=1 end=100", yencMinBufferSize},
+		{multipart, "=ypart begin=1 end=0", yencMinBufferSize},
+		{multipart, "=ypart begin=1 end=1048576", 1<<20 + 64},
+		{multipart, "=ypart begin=1 end=1099511627776", maxBodySize},
+		{multipart, "=ypart begin=1 end=9223372036854775807", maxBodySize},
+		{"=ybegin part=1 total=1 line=128 size=9223372036854775807 name=x", "=ypart begin=1 end=100", yencMinBufferSize},
+		{"=ybegin line=128 size=1048576 name=x", "", yencMinBufferSize},
+		{"=ybegin line=128 size=9223372036854775807 name=x", "", yencMinBufferSize},
 	}
 
 	for _, tc := range cases {
-		r := &Response{hasPart: tc.hasPart}
-		r.Metadata.PartSize = tc.partSize
-		r.Metadata.FileSize = tc.fileSize
-		require.Equal(t, tc.want, r.computeExpectedSize(),
-			"hasPart=%v partSize=%d fileSize=%d", tc.hasPart, tc.partSize, tc.fileSize)
+		t.Run(tc.begin+" "+tc.part, func(t *testing.T) {
+			response := yencResponse(t, tc.begin, tc.part)
+			require.Equal(t, tc.want, cap(response.Data))
+		})
 	}
 }
 
@@ -68,10 +80,13 @@ func TestExpectedSizeClamped(t *testing.T) {
 func TestYencHeaderParsingAllocations(t *testing.T) {
 	begin := []byte("=ybegin line=128 size=-1 name=unknown.bin")
 	end := []byte("=yend size=100 crc32=deadbeef")
+	var response Response
+	var settings decodeSettings
+	var p responseParser
 	allocs := testing.AllocsPerRun(1000, func() {
-		var r Response
-		r.processYencHeader(begin)
-		r.processYencHeader(end)
+		p.reset(&response, &settings)
+		p.processYencHeader(begin)
+		p.processYencHeader(end)
 	})
 	require.Equal(t, 1.0, allocs)
 }

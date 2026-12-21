@@ -11,6 +11,7 @@ type Decoder struct {
 	r        io.Reader
 	rb       readBuffer
 	settings decodeSettings
+	parser   responseParser
 
 	// Guards the request queue, which is the only state a second goroutine
 	// touches: a sender calling Expect, a monitor calling Pending, a supervisor
@@ -208,8 +209,8 @@ var (
 	ErrDataMissing    = errors.New("no binary data")
 	ErrDataCorruption = errors.New("data corruption detected") // io.EOF or ".\r\n" reached before =yend
 	ErrCrcMismatch    = errors.New("crc32 mismatch")
-	// ErrBodyTooLarge is returned, wrapped, for a yEnc body larger than 10 MiB
-	// decoded into Response.Data. A body streamed to a sink is not limited.
+	// ErrBodyTooLarge is returned, wrapped, for a body larger than 10 MiB
+	// decoded into Response.Data. A yEnc body streamed to a sink is not limited.
 	// The body is discarded and the response is read to its end, so the next
 	// response can still be decoded.
 	ErrBodyTooLarge = fmt.Errorf("body too large: %w", ErrDataCorruption)
@@ -258,8 +259,10 @@ func (d *Decoder) Next() (*Response, error) {
 
 	response := &Response{}
 	started, err := d.readResponse(response)
+	finished := d.parser.eof
+	d.parser.reset(nil, nil)
 
-	if response.eof {
+	if finished {
 		d.mu.Lock()
 		d.inFlight = nil
 		d.hasInFlight = false
@@ -331,6 +334,7 @@ const maxEmptyReads = 100
 func (d *Decoder) readResponse(response *Response) (started bool, err error) {
 	rb := &d.rb
 	rb.init()
+	d.parser.reset(response, &d.settings)
 
 	var readErr error
 	empty := 0
@@ -340,7 +344,7 @@ func (d *Decoder) readResponse(response *Response) (started bool, err error) {
 				started = true
 				d.pair(response)
 			}
-			consumed, done, err := response.feed(&d.settings, rb.window())
+			consumed, done, err := d.parser.feed(rb.window())
 			rb.advance(consumed)
 			if err != nil {
 				return started, err
