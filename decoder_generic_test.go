@@ -12,10 +12,10 @@ func TestDecodeGeneric(t *testing.T) {
 	cases := []struct {
 		name     string
 		raw      string
-		state    State
+		state    decodeState
 		expected string
 	}{
-		{"special", "\x2e\x2e\x2e\x2e\x2e\x2e\x0d\x0a\x3d\x6e\x2e\x2e\x2e", StateNone, "\u0004\u0004\u0004\u0004\u0004\u0004\u0004\u0004\u0004\u0004"},
+		{"special", "\x2e\x2e\x2e\x2e\x2e\x2e\x0d\x0a\x3d\x6e\x2e\x2e\x2e", stateNone, "\u0004\u0004\u0004\u0004\u0004\u0004\u0004\u0004\u0004\u0004"},
 	}
 
 	for _, tc := range cases {
@@ -30,11 +30,11 @@ func TestDecodeGeneric(t *testing.T) {
 }
 
 // TestDecodeTrailingCRLF: input that ends in "\r\n" is consumed whole, as
-// rapidyenc's C decoder does, and leaves the state at StateCRLF.
+// rapidyenc's C decoder does, and leaves the state at stateCRLF.
 func TestDecodeTrailingCRLF(t *testing.T) {
 	decoders := []struct {
 		name   string
-		decode func(dst, src []byte, state State) (int, []byte, State, End, error)
+		decode func(dst, src []byte, state decodeState) (int, []byte, decodeState, decodeEnd, error)
 	}{
 		{"decodeIncremental", decodeIncremental},
 		{"decodeGeneric", decodeGeneric},
@@ -43,11 +43,11 @@ func TestDecodeTrailingCRLF(t *testing.T) {
 		src := append(bytes.Repeat([]byte("a"), n), '\r', '\n')
 		for _, d := range decoders {
 			dst := make([]byte, len(src))
-			nSrc, out, state, end, err := d.decode(dst, src, StateNone)
+			nSrc, out, state, end, err := d.decode(dst, src, stateNone)
 			require.NoError(t, err)
 			require.Equal(t, len(src), nSrc, "%s, %d bytes", d.name, len(src))
-			require.Equal(t, StateCRLF, state, "%s, %d bytes", d.name, len(src))
-			require.Equal(t, EndNone, end, "%s, %d bytes", d.name, len(src))
+			require.Equal(t, stateCRLF, state, "%s, %d bytes", d.name, len(src))
+			require.Equal(t, endNone, end, "%s, %d bytes", d.name, len(src))
 			require.Equal(t, bytes.Repeat([]byte{'a' - 42}, n), out, "%s, %d bytes", d.name, len(src))
 		}
 	}

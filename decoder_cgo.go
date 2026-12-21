@@ -30,20 +30,20 @@ func maybeInitDecode() {
 }
 
 // decodeIncremental stops decoding when a yEnc/NNTP end sequence is found
-func decodeIncremental(dst, src []byte, state State) (nSrc int, decoded []byte, pState State, end End, err error) {
+func decodeIncremental(dst, src []byte, state decodeState) (nSrc int, decoded []byte, pState decodeState, end decodeEnd, err error) {
 	maybeInitDecode()
 
 	if len(src) == 0 {
-		return 0, nil, state, EndNone, nil
+		return 0, nil, state, endNone, nil
 	}
 
 	if len(dst) < len(src) {
-		return 0, nil, state, EndNone, errDestinationTooSmall
+		return 0, nil, state, endNone, errDestinationTooSmall
 	}
 
 	var cnSrc, cnDest C.size_t
 
-	result := End(C.rapidyenc_decode_incremental_go(
+	result := decodeEnd(C.rapidyenc_decode_incremental_go(
 		unsafe.Pointer(&src[0]),
 		unsafe.Pointer(&dst[0]),
 		C.size_t(len(src)),

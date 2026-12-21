@@ -19,7 +19,7 @@ type responseParser struct {
 	sinkPlaced   bool  // sinkBase and sinkLimit are set for this body
 	sinkBase     int64 // sink position of the body's first byte
 	sinkLimit    int64 // sink position no write reaches, -1 for none
-	state        State
+	state        decodeState
 	eof          bool
 	body         bool
 	hasPart      bool
@@ -443,8 +443,8 @@ func (p *responseParser) decodeYenc(buf []byte) (consumed int, err error) {
 		p.ensureData()
 	}
 
-	end := EndNone
-	for consumed < len(buf) && end == EndNone {
+	end := endNone
+	for consumed < len(buf) && end == endNone {
 		chunk := buf[consumed:]
 		var out []byte
 		if p.hasSink() {
@@ -474,17 +474,17 @@ func (p *responseParser) decodeYenc(buf []byte) (consumed int, err error) {
 	}
 
 	switch end {
-	case EndNone:
-		if p.state == StateCRLFEQ {
+	case endNone:
+		if p.state == stateCRLFEQ {
 			// Found "\r\n=" at the end of buf - might be start of =yend
-			p.state = StateCRLF
+			p.state = stateCRLF
 			consumed -= 1 // Back up to allow =yend detection
 		}
-	case EndControl:
+	case endControl:
 		// Found "\r\n=y" - likely =yend line, exit body mode
 		p.body = false
 		consumed -= 2 // Back up to include "=y" for header processing
-	case EndArticle:
+	case endArticle:
 		// Consumed "\r\n.\r\n" - NNTP article terminator, the response ends here
 		p.body = false
 		p.eof = true
@@ -591,7 +591,7 @@ func (p *responseParser) decodeUU(line []byte) error {
 // startYencBody starts decoding a yEnc body, which begins at the start of a line.
 func (p *responseParser) startYencBody() {
 	p.body = true
-	p.state = StateCRLF
+	p.state = stateCRLF
 }
 
 func (p *responseParser) processYencHeader(line []byte) {

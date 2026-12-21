@@ -39,8 +39,8 @@ func checkKernelProgress(t *testing.T, k *kernel[blockDecoder], src []byte) bool
 				k.name, consumed, len(in), offset, len(in)-kernelMaxTail, src)
 			return false
 		}
-		_, want, _, end, _ := decodeGeneric(make([]byte, consumed), in[:consumed], StateNone)
-		if end != EndNone {
+		_, want, _, end, _ := decodeGeneric(make([]byte, consumed), in[:consumed], stateNone)
+		if end != endNone {
 			t.Fatalf("test input has an end sequence in its first %d bytes: %q", consumed, src)
 		}
 		if !bytes.Equal(dest[:produced], want) {
@@ -80,7 +80,7 @@ func TestDecodeSIMDProgressBoundaries(t *testing.T) {
 
 // randYencLines builds valid yEnc: lines of escaped and literal bytes ending
 // in CRLF, with dot-stuffed line starts, and no end sequence. It starts
-// mid-line, matching the kernel's starting state of StateNone.
+// mid-line, matching the kernel's starting state of stateNone.
 func randYencLines(rnd *rand.Rand, n int) []byte {
 	out := make([]byte, 0, n+8)
 	lineStart := false

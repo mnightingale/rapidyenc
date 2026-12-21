@@ -26,12 +26,12 @@ func DecodeKernel() string {
 	return decodeKernelActive.name
 }
 
-func decodeIncremental(dest, src []byte, state State) (nSrc int, decoded []byte, pState State, end End, err error) {
+func decodeIncremental(dest, src []byte, state decodeState) (nSrc int, decoded []byte, pState decodeState, end decodeEnd, err error) {
 	return decodeWith(decodeKernelActive, dest, src, state)
 }
 
 // decodeWith decodes as decodeIncremental does, with kernel k.
-func decodeWith(k *kernel[blockDecoder], dest, src []byte, state State) (nSrc int, decoded []byte, pState State, end End, err error) {
+func decodeWith(k *kernel[blockDecoder], dest, src []byte, state decodeState) (nSrc int, decoded []byte, pState decodeState, end decodeEnd, err error) {
 	if k.blocks == nil {
 		return decodeGeneric(dest, src, state)
 	}
@@ -71,9 +71,9 @@ func decodeSIMD(
 	width int,
 	dest []byte,
 	src []byte,
-	state State,
+	state decodeState,
 	kernel blockDecoder,
-) (nSrc int, decoded []byte, pState State, end End, err error) {
+) (nSrc int, decoded []byte, pState decodeState, end decodeEnd, err error) {
 	length := len(src)
 
 	if length <= width*2 {
@@ -86,7 +86,7 @@ func decodeSIMD(
 	if alignment := width - int(uintptr(unsafe.Pointer(&src[0]))&uintptr(width-1)); alignment != width {
 		length -= alignment
 		nSrc, decoded, state, end, err = decodeGeneric(dest, src[:alignment], state)
-		if end != EndNone {
+		if end != endNone {
 			return nSrc, decoded, state, end, err
 		}
 		consumed += nSrc
@@ -109,59 +109,59 @@ func decodeSIMD(
 		var nextMask uint16
 
 		switch state {
-		case StateCRLF:
+		case stateCRLF:
 			if isRaw && src[0] == '.' {
 				nextMask = 1
 				if searchEnd && bytes.HasPrefix(src[1:], []byte("\r\n")) {
-					state = StateCRLF
-					return consumed + 3, dest[:produced], state, EndArticle, nil
+					state = stateCRLF
+					return consumed + 3, dest[:produced], state, endArticle, nil
 				}
 				if searchEnd && bytes.HasPrefix(src[1:], []byte("=y")) {
-					state = StateNone
-					return consumed + 3, dest[:produced], state, EndControl, nil
+					state = stateNone
+					return consumed + 3, dest[:produced], state, endControl, nil
 				}
 			} else if searchEnd && bytes.HasPrefix(src, []byte("=y")) {
-				state = StateNone
-				return consumed + 2, dest[:produced], state, EndControl, nil
+				state = stateNone
+				return consumed + 2, dest[:produced], state, endControl, nil
 			}
-		case StateCR:
+		case stateCR:
 			if isRaw && len(src) >= 2 && src[0] == '\n' && src[1] == '.' {
 				nextMask = 2
 				if searchEnd && bytes.HasPrefix(src[2:], []byte("\r\n")) {
-					state = StateCRLF
-					return consumed + 4, dest[:produced], state, EndArticle, nil
+					state = stateCRLF
+					return consumed + 4, dest[:produced], state, endArticle, nil
 				}
 				if searchEnd && bytes.HasPrefix(src[2:], []byte("=y")) {
-					state = StateNone
-					return consumed + 4, dest[:produced], state, EndControl, nil
+					state = stateNone
+					return consumed + 4, dest[:produced], state, endControl, nil
 				}
 			} else if searchEnd && bytes.HasPrefix(src, []byte("\n=y")) {
-				state = StateNone
-				return consumed + 3, dest[:produced], state, EndControl, nil
+				state = stateNone
+				return consumed + 3, dest[:produced], state, endControl, nil
 			}
-		case StateCRLFDT:
+		case stateCRLFDT:
 			if searchEnd && bytes.HasPrefix(src, []byte("\r\n")) {
-				state = StateCRLF
-				return consumed + 2, dest[:produced], state, EndArticle, nil
+				state = stateCRLF
+				return consumed + 2, dest[:produced], state, endArticle, nil
 			}
 			if searchEnd && bytes.HasPrefix(src, []byte("=y")) {
-				state = StateNone
-				return consumed + 2, dest[:produced], state, EndControl, nil
+				state = stateNone
+				return consumed + 2, dest[:produced], state, endControl, nil
 			}
-		case StateCRLFDTCR:
+		case stateCRLFDTCR:
 			if searchEnd && bytes.HasPrefix(src, []byte("\n")) {
-				state = StateCRLF
-				return consumed + 1, dest[:produced], state, EndArticle, nil
+				state = stateCRLF
+				return consumed + 1, dest[:produced], state, endArticle, nil
 			}
-		case StateCRLFEQ:
+		case stateCRLFEQ:
 			if searchEnd && bytes.HasPrefix(src, []byte("y")) {
-				state = StateNone
-				return consumed + 1, dest[:produced], state, EndControl, nil
+				state = stateNone
+				return consumed + 1, dest[:produced], state, endControl, nil
 			}
 		}
 
 		var escFirst uint64
-		if state == StateEQ || state == StateCRLFEQ {
+		if state == stateEQ || state == stateCRLFEQ {
 			escFirst = 1
 		}
 
@@ -173,13 +173,13 @@ func decodeSIMD(
 
 		switch {
 		case escFirst > 0:
-			state = StateEQ
+			state = stateEQ
 		case nextMask == 1:
-			state = StateCRLF
+			state = stateCRLF
 		case nextMask == 2:
-			state = StateCR
+			state = stateCR
 		default:
-			state = StateNone
+			state = stateNone
 		}
 	}
 
@@ -190,5 +190,5 @@ func decodeSIMD(
 		return consumed, dest[:produced], state, end, err
 	}
 
-	return consumed, dest[:produced], state, EndNone, nil
+	return consumed, dest[:produced], state, endNone, nil
 }

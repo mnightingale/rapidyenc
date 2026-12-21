@@ -17,7 +17,7 @@ import (
 // escapes, line endings, dot-stuffing and the "=y" terminator.
 var yencAlphabet = []byte("=\r\n.y\r\n=abcABC \x00\xff*")
 
-var decodeStates = []State{StateNone, StateCRLF, StateCR, StateEQ, StateCRLFDT, StateCRLFDTCR, StateCRLFEQ}
+var decodeStates = []decodeState{stateNone, stateCRLF, stateCR, stateEQ, stateCRLFDT, stateCRLFDTCR, stateCRLFEQ}
 
 // place copies src into a buffer at the given offset, with slack after it so
 // the kernels' read-ahead (up to 16 bytes past the last block) stays in-bounds.
@@ -53,8 +53,8 @@ func injectSequences(rnd *rand.Rand, src []byte) {
 type decodeResult struct {
 	n     int
 	out   []byte
-	state State
-	end   End
+	state decodeState
+	end   decodeEnd
 }
 
 func (r decodeResult) equal(o decodeResult) bool {
@@ -62,7 +62,7 @@ func (r decodeResult) equal(o decodeResult) bool {
 }
 
 // decodeAll drives an incremental decoder to completion.
-func decodeAll(t *testing.T, fn func(dst, src []byte, state State) (int, []byte, State, End, error), src []byte, offset int, state State) decodeResult {
+func decodeAll(t *testing.T, fn func(dst, src []byte, state decodeState) (int, []byte, decodeState, decodeEnd, error), src []byte, offset int, state decodeState) decodeResult {
 	t.Helper()
 	res := decodeResult{state: state}
 	for {
@@ -74,17 +74,17 @@ func decodeAll(t *testing.T, fn func(dst, src []byte, state State) (int, []byte,
 		res.out = append(res.out, dec...)
 		res.n += n
 		res.state = st
-		if end != EndNone || n == 0 || res.n >= len(src) {
+		if end != endNone || n == 0 || res.n >= len(src) {
 			res.end = end
 			return res
 		}
 	}
 }
 
-func checkDecode(t *testing.T, k *kernel[blockDecoder], src []byte, offset int, state State) bool {
+func checkDecode(t *testing.T, k *kernel[blockDecoder], src []byte, offset int, state decodeState) bool {
 	t.Helper()
 	want := decodeAll(t, decodeGeneric, src, offset, state)
-	got := decodeAll(t, func(dst, src []byte, state State) (int, []byte, State, End, error) {
+	got := decodeAll(t, func(dst, src []byte, state decodeState) (int, []byte, decodeState, decodeEnd, error) {
 		return decodeWith(k, dst, src, state)
 	}, src, offset, state)
 	if want.equal(got) {
@@ -126,7 +126,7 @@ func TestDecodeSIMDBoundaries(t *testing.T) {
 	}
 	eachKernel(t, decodeKernels, func(t *testing.T, k *kernel[blockDecoder]) {
 		for _, seq := range seqs {
-			for _, state := range []State{StateNone, StateCRLF, StateCR} {
+			for _, state := range []decodeState{stateNone, stateCRLF, stateCR} {
 				for pos := 0; pos < 140; pos++ {
 					src := bytes.Repeat([]byte("A"), 200)
 					copy(src[pos:], seq)
