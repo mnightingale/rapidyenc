@@ -15,9 +15,9 @@ import (
 
 // encodeKernelMaxTail is the most input a kernel may leave unconsumed. AVX2
 // stops once fewer than 129 bytes remain, keeping room for an end-of-line
-// reload, and then rewinds past a line end by up to a vector; NEON stops once
-// fewer than 64 remain. A kernel that stops encoding after its first few
-// vectors leaves far more than this on the larger inputs, so it still fails.
+// reload, and NEON once fewer than 64 do; the limit leaves a vector of margin
+// above that. A kernel that stops encoding after its first few vectors leaves
+// far more than this on the larger inputs, so it still fails.
 const encodeKernelMaxTail = 3 * 64
 
 // checkEncodeKernelProgress runs kernel k over src and fails if it stops more
