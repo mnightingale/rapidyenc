@@ -106,3 +106,22 @@ func TestYencHeaderFileNameChanges(t *testing.T) {
 	p.processYencHeader([]byte("=ybegin line=128 size=1"))
 	require.Empty(t, response.Metadata.FileName)
 }
+
+// =ybegin ends with name=<filename>, so attribute-like text inside the filename
+// must not be parsed as part=, total=, or size=.
+func TestYencBeginFilenameNotParsedAsAttributes(t *testing.T) {
+	for _, name := range []string{"sample file", "sample part=1", "sample total=9 size=999 part=2"} {
+		t.Run(name, func(t *testing.T) {
+			wire := partArticle("=ybegin line=128 size=100 name="+name+"\r\n", 100)
+			dec := NewDecoder(strings.NewReader(wire + followUp))
+			resp, err := dec.Next()
+			require.NoError(t, err)
+			require.Equal(t, name, resp.Metadata.FileName)
+			require.Zero(t, resp.Metadata.PartNumber)
+			require.Zero(t, resp.Metadata.TotalParts)
+			require.Equal(t, int64(100), resp.Metadata.FileSize)
+			require.Len(t, resp.Data, 100)
+			requireFollowUp(t, dec)
+		})
+	}
+}
