@@ -147,6 +147,40 @@ func TestEmptySecondBody(t *testing.T) {
 	requireFollowUp(t, dec)
 }
 
+// A second body in the same response must have its own =yend trailer and cannot
+// inherit the trailer or CRC of an earlier body; an earlier body's CRC error is
+// also preserved.
+func TestSecondBodyRequiresOwnTrailer(t *testing.T) {
+	const empty = "=ybegin line=128 size=0 name=w\r\n=yend size=0"
+	cases := []struct {
+		name  string
+		prior string
+	}{
+		{"no prior body", ""},
+		{"prior empty body without crc", empty + "\r\n"},
+		{"prior empty body with zero crc", empty + " crc32=00000000\r\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wire := "222 body follows\r\n" + tc.prior + "=ybegin line=128 size=1 name=f\r\n\x8b\r\n.\r\n"
+			dec := NewDecoder(strings.NewReader(wire + followUp))
+			_, err := dec.Next()
+			require.ErrorIs(t, err, ErrDataCorruption)
+			requireFollowUp(t, dec)
+		})
+	}
+
+	t.Run("prior body crc mismatch preserved", func(t *testing.T) {
+		wire := "222 body follows\r\n" +
+			"=ybegin line=128 size=1 name=a\r\n\x8b\r\n=yend size=1 crc32=deadbeef\r\n" +
+			"=ybegin line=128 size=0 name=b\r\n=yend size=0\r\n.\r\n"
+		dec := NewDecoder(strings.NewReader(wire + followUp))
+		_, err := dec.Next()
+		require.ErrorIs(t, err, ErrCrcMismatch)
+		requireFollowUp(t, dec)
+	})
+}
+
 // Data starts with room for 1024 bytes when there is no =ypart, so after 1023
 // bytes the next line's "=" has room for one decoded byte.
 func TestEscapeWithOneByteOfRoom(t *testing.T) {
