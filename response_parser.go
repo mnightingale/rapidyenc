@@ -27,8 +27,8 @@ type responseParser struct {
 	hasBegin     bool
 	hasEnd       bool
 	hasCrc       bool
-	hasEmptyLine bool // for article requests has the empty line separating headers and body been seen
-	oversized    bool // the body outgrew maxBodySize and was discarded
+	hasEmptyLine bool   // for article requests has the empty line separating headers and body been seen
+	oversized    bool   // the body outgrew maxBodySize and was discarded
 	fileName     string // the last =ybegin name, kept across responses
 }
 
@@ -355,7 +355,11 @@ func (p *responseParser) rejectSink(reason string) {
 // placeSink decides, once per response, where in the sink the body goes and how
 // far it may run, from the headers seen before the body starts.
 func (p *responseParser) placeSink() {
-	if !p.hasSink() || p.sinkPlaced {
+	if !p.hasSink() {
+		return
+	}
+	if p.sinkPlaced {
+		p.rejectSink("a second body in one response")
 		return
 	}
 	p.sinkPlaced = true
