@@ -102,13 +102,31 @@ func TestBodyLargerThanDeclared(t *testing.T) {
 }
 
 func TestBodyLargerThanMaxPartSize(t *testing.T) {
-	size := yencMaxPartSize + 1000
+	size := maxBodySize + 1000
 	dec := NewDecoder(strings.NewReader(yencArticle(size, "=yend size=3\r\n.\r\n") + followUp))
 	resp, err := dec.Next()
 	require.ErrorIs(t, err, ErrBodyTooLarge)
 	require.ErrorIs(t, err, ErrDataCorruption)
 	require.Empty(t, resp.Data)
-	require.LessOrEqual(t, cap(resp.Data), yencMaxPartSize)
+	require.LessOrEqual(t, cap(resp.Data), maxBodySize)
+	require.Zero(t, resp.Metadata.BytesProduced)
+	requireFollowUp(t, dec)
+}
+
+func TestUUBodyLargerThanMaxPartSize(t *testing.T) {
+	line := uuLine(bytes.Repeat([]byte("abc"), 15)) + "\r\n"
+	var b strings.Builder
+	b.WriteString("222 0 <uu@x>\r\nbegin 644 big.bin\r\n")
+	for range maxBodySize/45 + 100 {
+		b.WriteString(line)
+	}
+	b.WriteString("`\r\nend\r\n.\r\n")
+
+	dec := NewDecoder(strings.NewReader(b.String() + followUp))
+	resp, err := dec.Next()
+	require.ErrorIs(t, err, ErrBodyTooLarge)
+	require.Empty(t, resp.Data)
+	require.LessOrEqual(t, cap(resp.Data), 2*maxBodySize)
 	require.Zero(t, resp.Metadata.BytesProduced)
 	requireFollowUp(t, dec)
 }

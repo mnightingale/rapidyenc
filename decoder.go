@@ -209,8 +209,8 @@ var (
 	ErrDataMissing    = errors.New("no binary data")
 	ErrDataCorruption = errors.New("data corruption detected") // io.EOF or ".\r\n" reached before =yend
 	ErrCrcMismatch    = errors.New("crc32 mismatch")
-	// ErrBodyTooLarge is returned, wrapped, for a yEnc body larger than 10 MiB
-	// decoded into Response.Data. A body streamed to a sink is not limited.
+	// ErrBodyTooLarge is returned, wrapped, for a body larger than 10 MiB
+	// decoded into Response.Data. A yEnc body streamed to a sink is not limited.
 	// The body is discarded and the response is read to its end, so the next
 	// response can still be decoded.
 	ErrBodyTooLarge = fmt.Errorf("body too large: %w", ErrDataCorruption)

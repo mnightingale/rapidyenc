@@ -28,7 +28,7 @@ type responseParser struct {
 	hasEnd       bool
 	hasCrc       bool
 	hasEmptyLine bool // for article requests has the empty line separating headers and body been seen
-	oversized    bool // the body outgrew yencMaxPartSize and was discarded
+	oversized    bool // the body outgrew maxBodySize and was discarded
 }
 
 // reset starts parsing a new response into r.
@@ -51,15 +51,12 @@ func (p *responseParser) feed(buf []byte) (consumed int, done bool, err error) {
 }
 
 func (p *responseParser) metaError() error {
-	if p.r.Metadata.Format == FormatUU {
-		return nil
+	if p.oversized {
+		return fmt.Errorf("[rapidyenc] body larger than %d bytes discarded: %w", maxBodySize, ErrBodyTooLarge)
 	}
 	if p.r.Metadata.Format == FormatYenc {
 		if !p.hasBegin {
 			return fmt.Errorf("[rapidyenc] end of article without finding \"=ybegin\" header: %w", ErrDataMissing)
-		}
-		if p.oversized {
-			return fmt.Errorf("[rapidyenc] body larger than %d bytes discarded: %w", yencMaxPartSize, ErrBodyTooLarge)
 		}
 		if !p.hasEnd {
 			return fmt.Errorf("[rapidyenc] end of article without finding \"=yend\" trailer: %w", ErrDataCorruption)
@@ -282,7 +279,7 @@ func isMultiline(code int) bool {
 }
 
 const (
-	yencMaxPartSize   = 10 * 1024 * 1024 // 10 MiB
+	maxBodySize       = 10 * 1024 * 1024 // 10 MiB
 	yencMinBufferSize = 1024
 )
 
@@ -296,11 +293,11 @@ func (p *responseParser) computeExpectedSize() int {
 	}
 	// Clamp before the margin is added; a header size near MaxInt64 would
 	// overflow, and int(base) would truncate on a 32-bit platform
-	base = min(base, yencMaxPartSize)
+	base = min(base, maxBodySize)
 	expected := int(base) + 64 // small margin to see the end of yEnc data
 
 	expected = max(expected, yencMinBufferSize)
-	expected = min(expected, yencMaxPartSize)
+	expected = min(expected, maxBodySize)
 
 	return expected
 }
@@ -324,18 +321,18 @@ func (p *responseParser) ensureData() {
 	}
 }
 
-// makeRoom gives a full p.r.Data more capacity, up to yencMaxPartSize. A body
+// makeRoom gives a full p.r.Data more capacity, up to maxBodySize. A body
 // that would outgrow that is discarded: p.r.Data is emptied and later output
 // overwrites it, so the rest of the body is still decoded to stay in step.
 func (p *responseParser) makeRoom() {
-	if cap(p.r.Data) >= yencMaxPartSize {
+	if cap(p.r.Data) >= maxBodySize {
 		p.oversized = true
 		p.r.Data = p.r.Data[:0]
 		p.r.Metadata.BytesProduced = 0
 		p.r.Metadata.CRC = 0
 		return
 	}
-	newData := make([]byte, len(p.r.Data), min(2*cap(p.r.Data), yencMaxPartSize))
+	newData := make([]byte, len(p.r.Data), min(2*cap(p.r.Data), maxBodySize))
 	copy(newData, p.r.Data)
 	p.r.Data = newData
 }
@@ -418,7 +415,7 @@ func (p *responseParser) writeSink(decoded []byte) {
 }
 
 // keep records decoded bytes, in the sink or in p.r.Data unless the body has
-// outgrown yencMaxPartSize and is being discarded. A sink is bounded by the
+// outgrown maxBodySize and is being discarded. A sink is bounded by the
 // =ypart range and WithSinkEnd instead.
 func (p *responseParser) keep(decoded []byte) {
 	if p.oversized {
@@ -575,7 +572,13 @@ func (p *responseParser) decodeUU(line []byte) error {
 			p.r.Metadata.BadData = true
 		}
 
-		if len(decoded) > 0 {
+		if !p.oversized && len(p.r.Data)+len(decoded) > maxBodySize {
+			p.oversized = true
+			p.r.Data = p.r.Data[:0]
+			p.r.Metadata.BytesProduced = 0
+			p.r.Metadata.CRC = 0
+		}
+		if len(decoded) > 0 && !p.oversized {
 			p.r.Data = append(p.r.Data, decoded...)
 			p.r.Metadata.BytesProduced += int64(len(decoded))
 			p.r.Metadata.CRC = crcUpdate(p.r.Metadata.CRC, decoded)
