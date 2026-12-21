@@ -57,7 +57,9 @@ func encodeSIMD(
 	*colOffset = col
 
 	if consumed >= length {
-		// no tail for encodeGeneric, so apply its trailing whitespace escape here
+		// The kernels always leave a tail, so this is defensive: a kernel that
+		// consumed everything would leave no tail for encodeGeneric, so apply
+		// its trailing whitespace escape here
 		if doEnd && written > 0 {
 			if lc := dest[written-1]; lc == '\t' || lc == ' ' {
 				dest[written-1] = '='
