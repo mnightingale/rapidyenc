@@ -103,6 +103,13 @@ func initAVX2Encoder() {
 	firstCharAdj = archsimd.LoadInt8x32([]int8{88, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
 }
 
+// encInputOffset is the C++ INPUT_OFFSET (YMM_SIZE*4 + 1 - 1, the -1 turning
+// its <= into <): the SIMD loop runs, and an end-of-line reloads, only while
+// more than this many bytes of src remain. That leaves room for a chunk and an
+// end-of-line reload, and means a line the kernel ends always has input after
+// it, so its line break is never the last thing written.
+const encInputOffset = 32 * 4
+
 // encodeSIMDAVX2 performs the AVX2 SIMD encoding kernel.
 // It returns how many source bytes were consumed, how many destination bytes
 // were written, and the column the next byte starts at.
@@ -111,9 +118,8 @@ func encodeSIMDAVX2(lineSize, column int, src, dest []byte) (consumed, written, 
 	const chunk = vecSize * 2 // 64 bytes per iteration
 	length := len(src)
 
-	// Need at least chunk+1 bytes for the SIMD loop to operate safely.
-	// The extra 1 is for the fast-path shifted load (1 byte before current position).
-	if length <= chunk+1 || lineSize < 16 {
+	// The SIMD loop only runs while more than encInputOffset bytes remain.
+	if length <= encInputOffset || lineSize < 16 {
 		return 0, 0, column
 	}
 
@@ -191,10 +197,8 @@ func encodeSIMDAVX2(lineSize, column int, src, dest []byte) (consumed, written, 
 		}
 	}
 
-	// Main SIMD loop
-	// endPos: the SIMD loop needs room for the current chunk (64) plus
-	// a possible EOL reload (65 more bytes), so we stop at length - chunk - 1.
-	endPos := length - chunk - 1
+	// Main SIMD loop, while more than encInputOffset bytes remain
+	endPos := length - encInputOffset
 
 	var cmpA, cmpB archsimd.Mask8x32
 	var dataA, dataB archsimd.Int8x32
@@ -205,7 +209,7 @@ func encodeSIMDAVX2(lineSize, column int, src, dest []byte) (consumed, written, 
 	var readPos int
 	var zeroI8 archsimd.Int8x32 // zero vector for sign-bit comparisons
 
-	for pos+chunk <= endPos {
+	for pos < endPos {
 		readPos = pos
 		dataA = archsimd.LoadUint8x32(src[readPos:]).AsInt8x32()
 		dataB = archsimd.LoadUint8x32(src[readPos+vecSize:]).AsInt8x32()
@@ -394,9 +398,11 @@ func encodeEOLHandle(
 	wp += 3 + int(eolChar>>27)
 	col = lineSizeOffset
 
-	// Check if we've exhausted the SIMD-processable range
-	endPos := len(src) - chunk - 1
-	if pos >= endPos {
+	// Reload only while more than encInputOffset bytes remain, as the main
+	// loop runs. Each read then ends at least a chunk before the end of src, so
+	// src[pos], the last character of the line just ended, always has at least
+	// a chunk of input after it.
+	if pos >= len(src)-encInputOffset {
 		pos++
 		var zeroVec archsimd.Int8x32
 		var zeroMask archsimd.Mask8x32
