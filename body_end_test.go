@@ -3,6 +3,7 @@ package rapidyenc
 import (
 	"bytes"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"strings"
 	"testing"
@@ -38,10 +39,10 @@ func requireFollowUp(t *testing.T, dec *Decoder, msgAndArgs ...any) {
 }
 
 // yencArticle returns a response whose body has size bytes of 'a' in
-// 128-byte lines under a header that declares size=3, followed by trailer.
-func yencArticle(size int, trailer string) string {
+// 128-byte lines under a header that declares size=declared, followed by trailer.
+func yencArticle(declared, size int, trailer string) string {
 	var b strings.Builder
-	b.WriteString("222 0 <c@x>\r\n=ybegin line=128 size=3 name=z\r\n")
+	fmt.Fprintf(&b, "222 0 <c@x>\r\n=ybegin line=128 size=%d name=z\r\n", declared)
 	for left := size; left > 0; left -= 128 {
 		b.WriteString(strings.Repeat("\x8b", min(left, 128)) + "\r\n")
 	}
@@ -93,7 +94,7 @@ func TestBodyLargerThanDeclared(t *testing.T) {
 	for _, trailer := range []string{".\r\n", "=yend size=3\r\n.\r\n"} {
 		for size := 960; size <= 1100; size++ {
 			t.Run(fmt.Sprintf("%q/%d", trailer, size), func(t *testing.T) {
-				dec := NewDecoder(strings.NewReader(yencArticle(size, trailer) + followUp))
+				dec := NewDecoder(strings.NewReader(yencArticle(3, size, trailer) + followUp))
 				resp, err := dec.Next()
 				require.ErrorIs(t, err, ErrDataCorruption)
 				require.Equal(t, bytes.Repeat([]byte("a"), size), resp.Data)
@@ -105,7 +106,7 @@ func TestBodyLargerThanDeclared(t *testing.T) {
 
 func TestBodyLargerThanMaxPartSize(t *testing.T) {
 	size := maxBodySize + 1000
-	dec := NewDecoder(strings.NewReader(yencArticle(size, "=yend size=3\r\n.\r\n") + followUp))
+	dec := NewDecoder(strings.NewReader(yencArticle(3, size, "=yend size=3\r\n.\r\n") + followUp))
 	resp, err := dec.Next()
 	require.ErrorIs(t, err, ErrBodyTooLarge)
 	require.ErrorIs(t, err, ErrDataCorruption)
@@ -116,10 +117,10 @@ func TestBodyLargerThanMaxPartSize(t *testing.T) {
 }
 
 func TestBodyLimitIndependentOfCapacity(t *testing.T) {
-	for _, size := range []int{maxBodySize - 1, maxBodySize, maxBodySize + 1, 11 << 20} {
-		wire := yencArticle(size, fmt.Sprintf("=yend size=%d\r\n.\r\n", size))
-		wire = strings.Replace(wire, "size=3 ", fmt.Sprintf("size=%d ", size), 1)
-		for _, poolCap := range []int{0, maxBodySize, 12 << 20} {
+	for _, size := range []int{maxBodySize - 1, maxBodySize, maxBodySize + 1, maxBodySize + 1<<20} {
+		want := bytes.Repeat([]byte("a"), size)
+		wire := yencArticle(size, size, fmt.Sprintf("=yend size=%d crc32=%08x\r\n.\r\n", size, crc32.ChecksumIEEE(want)))
+		for _, poolCap := range []int{0, maxBodySize, maxBodySize + 2<<20} {
 			t.Run(fmt.Sprintf("size=%d/pool=%d", size, poolCap), func(t *testing.T) {
 				var opts []DecoderOption
 				if poolCap > 0 {
@@ -131,6 +132,8 @@ func TestBodyLimitIndependentOfCapacity(t *testing.T) {
 				if size <= maxBodySize {
 					require.NoError(t, err)
 					require.Len(t, resp.Data, size)
+					require.True(t, bytes.Equal(want, resp.Data))
+					require.Equal(t, resp.Metadata.ExpectedCRC, resp.Metadata.CRC)
 				} else {
 					require.ErrorIs(t, err, ErrBodyTooLarge)
 					require.Empty(t, resp.Data)
