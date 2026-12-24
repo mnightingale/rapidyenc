@@ -120,23 +120,10 @@ func TestSequentialSinkStopsAtSinkEnd(t *testing.T) {
 	requireFollowUp(t, dec)
 }
 
-type checkedWriterAt struct {
-	t       *testing.T
-	written int64
-}
-
-func (w *checkedWriterAt) WriteAt(p []byte, off int64) (int, error) {
-	require.GreaterOrEqual(w.t, off, int64(0), "WriteAt must not receive a negative offset")
-	w.written += int64(len(p))
-	return len(p), nil
-}
-
-// A part whose range ends at math.MaxInt64 must not overflow the sink bounds
-// check, write past PartSize, or wrap the next chunk's offset negative.
-func TestSinkBoundsCheckNoInt64Overflow(t *testing.T) {
+// Only the last addressable byte is written, at its offset.
+func TestSinkPlacesPartEndingAtMaxInt64(t *testing.T) {
 	article := partArticle(fmt.Sprintf("=ybegin part=1 line=128 size=100 name=f\r\n=ypart begin=%d end=%d\r\n", math.MaxInt64, math.MaxInt64), 300)
-	sink := &checkedWriterAt{t: t}
-	// Split across two reads so a second chunk would wrap pos negative without the guard.
+	sink := new(recordingWriterAt)
 	mid := len(article) / 2
 	dec := NewDecoder(&chunkReader{parts: [][]byte{[]byte(article[:mid]), []byte(article[mid:] + followUp)}})
 	dec.Expect("request", sink)
@@ -144,6 +131,8 @@ func TestSinkBoundsCheckNoInt64Overflow(t *testing.T) {
 	resp, err := dec.Next()
 	require.ErrorIs(t, err, ErrDataCorruption)
 	require.False(t, resp.SinkFailed)
-	require.Equal(t, int64(1), sink.written)
+	require.Equal(t, 1, sink.writes)
+	require.Equal(t, int64(math.MaxInt64-1), sink.min)
+	require.Equal(t, int64(math.MaxInt64), sink.max)
 	requireFollowUp(t, dec)
 }
