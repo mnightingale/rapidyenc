@@ -2,6 +2,7 @@ package rapidyenc
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -166,5 +167,22 @@ func TestSequentialSinkStopsAtSinkEnd(t *testing.T) {
 	require.True(t, resp.SinkFailed)
 	require.ErrorIs(t, resp.SinkError, ErrNotPlaced)
 	require.Equal(t, strings.Repeat("a", 200), out.String())
+	requireFollowUp(t, dec)
+}
+
+// Only the last addressable byte is written, at its offset.
+func TestSinkPlacesPartEndingAtMaxInt64(t *testing.T) {
+	article := partArticle(fmt.Sprintf("=ybegin part=1 line=128 size=100 name=f\r\n=ypart begin=%d end=%d\r\n", math.MaxInt64, math.MaxInt64), 300)
+	sink := new(recordingWriterAt)
+	mid := len(article) / 2
+	dec := NewDecoder(&chunkReader{parts: [][]byte{[]byte(article[:mid]), []byte(article[mid:] + followUp)}})
+	dec.Expect("request", sink)
+
+	resp, err := dec.Next()
+	require.ErrorIs(t, err, ErrDataCorruption)
+	require.False(t, resp.SinkFailed)
+	require.Equal(t, 1, sink.writes)
+	require.Equal(t, int64(math.MaxInt64-1), sink.min)
+	require.Equal(t, int64(math.MaxInt64), sink.max)
 	requireFollowUp(t, dec)
 }
