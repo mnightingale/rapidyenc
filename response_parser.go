@@ -324,17 +324,8 @@ func (p *responseParser) ensureData() {
 	}
 }
 
-// makeRoom gives a full p.r.Data more capacity, up to maxBodySize. A body
-// that would outgrow that is discarded: p.r.Data is emptied and later output
-// overwrites it, so the rest of the body is still decoded to stay in step.
+// makeRoom gives a full p.r.Data more capacity, up to maxBodySize.
 func (p *responseParser) makeRoom() {
-	if cap(p.r.Data) >= maxBodySize {
-		p.oversized = true
-		p.r.Data = p.r.Data[:0]
-		p.r.Metadata.BytesProduced = 0
-		p.r.Metadata.CRC = 0
-		return
-	}
 	newData := make([]byte, len(p.r.Data), min(2*cap(p.r.Data), maxBodySize))
 	copy(newData, p.r.Data)
 	p.r.Data = newData
@@ -438,6 +429,13 @@ func (p *responseParser) keep(decoded []byte) {
 	if p.hasSink() {
 		p.writeSink(decoded)
 	} else {
+		if len(p.r.Data)+len(decoded) > maxBodySize {
+			p.oversized = true
+			p.r.Data = p.r.Data[:0]
+			p.r.Metadata.BytesProduced = 0
+			p.r.Metadata.CRC = 0
+			return
+		}
 		p.r.Data = p.r.Data[:len(p.r.Data)+len(decoded)]
 	}
 	p.r.Metadata.CRC = crcUpdate(p.r.Metadata.CRC, decoded)
@@ -459,13 +457,13 @@ func (p *responseParser) decodeYenc(buf []byte) (consumed int, err error) {
 	for consumed < len(buf) && end == endNone {
 		src := buf[consumed:]
 		var out []byte
-		if p.hasSink() {
+		if p.hasSink() || p.oversized || len(p.r.Data) >= maxBodySize {
 			out = p.settings.decodeScratch(len(src))
 		} else {
 			if len(p.r.Data) == cap(p.r.Data) {
 				p.makeRoom()
 			}
-			out = p.r.Data[len(p.r.Data):cap(p.r.Data)]
+			out = p.r.Data[len(p.r.Data):min(cap(p.r.Data), maxBodySize)]
 		}
 
 		var n int
