@@ -23,9 +23,10 @@ const encodeKernelMaxTail = 3 * 64
 // checkEncodeKernelProgress runs kernel k over src and fails if it stops more
 // than encodeKernelMaxTail bytes short of the end, or if finishing from where
 // it stopped with encodeGeneric does not give what encodeGeneric gives for all
-// of src. A kernel may end a line as soon as it is full, where encodeGeneric
-// waits for the next byte, so its output alone can differ from encodeGeneric's
-// over the same bytes.
+// of src. A kernel may stop with its output ending in a line break that
+// encodeGeneric would only write once the next byte arrives, so its output
+// alone can differ from encodeGeneric's over the same bytes; it always leaves
+// that next byte unconsumed, so the finished output matches.
 func checkEncodeKernelProgress(t *testing.T, k *kernel[blockEncoder], lineSize, startCol int, src []byte) bool {
 	t.Helper()
 	dest := make([]byte, maxLength(len(src), lineSize))

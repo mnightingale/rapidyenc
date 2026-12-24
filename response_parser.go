@@ -165,6 +165,13 @@ func (p *responseParser) detectFormat(line []byte) {
 		return
 	}
 
+	// Only attempt UU detection in body lines; HEAD/OVER responses carry no UU
+	// body and ARTICLE headers (e.g. a 60- or 61-byte Message-ID) must not be
+	// mistaken for uuencoded data.
+	if !p.settings.statusLineConsumed && !(p.r.Metadata.StatusCode == nntpBody || (p.r.Metadata.StatusCode == nntpArticle && p.hasEmptyLine)) {
+		return
+	}
+
 	// UUEncode detection: 60 or 61 chars, starts with 'M'
 	if (len(line) == 60 || len(line) == 61) && line[0] == 'M' {
 		p.r.Metadata.Format = FormatUU
@@ -204,11 +211,6 @@ func (p *responseParser) detectFormat(line []byte) {
 
 	// Multipart UU with a short final part
 	if len(line) <= 1 {
-		return
-	}
-
-	// For Article responses only consider after the headers
-	if !p.settings.statusLineConsumed && !(p.r.Metadata.StatusCode == nntpBody || (p.r.Metadata.StatusCode == nntpArticle && p.hasEmptyLine)) {
 		return
 	}
 

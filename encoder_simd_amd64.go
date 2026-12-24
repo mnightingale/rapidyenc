@@ -7,45 +7,85 @@ import (
 	"simd/archsimd"
 )
 
-// archEncodeKernels are the amd64 encode kernels.
+// archEncodeKernels are the amd64 encode kernels. As in the C++ dispatch,
+// AVX-512 CPUs without VBMI2 use the AVX2 level: there is no separate AVX3
+// encoder.
 func archEncodeKernels() []*kernel[blockEncoder] {
-	return []*kernel[blockEncoder]{{
-		name:      "AVX2",
-		supported: archsimd.X86.AVX2,
-		setup:     initAVX2Encoder,
-		blocks:    encodeSIMDAVX2,
-	}}
+	return []*kernel[blockEncoder]{
+		{
+			name:      "VBMI2",
+			supported: func() bool { return archsimd.X86.AVX512() && archsimd.X86.AVX512VBMI2() },
+			setup:     initAVX2Encoder[isaVBMI2],
+			blocks:    encodeSIMDAVX2[isaVBMI2],
+		},
+		{
+			name:      "AVX2",
+			supported: archsimd.X86.AVX2,
+			setup:     initAVX2Encoder[isaAVX2],
+			blocks:    encodeSIMDAVX2[isaAVX2],
+		},
+	}
 }
 
 var (
 	encoderLUT                lookupsAVX2
 	encoderSpecialLUT         archsimd.Int8x32
 	broadcast42, broadcast106 archsimd.Int8x32
+	broadcast64               archsimd.Int8x32
 	firstCharAdj              archsimd.Int8x32
 )
 
+// lookupsAVX2 holds the C++ lookupsAVX2 tables. The C++ lookupsVBMI2 has only
+// eolLastChar, so the VBMI2 level shares that field and leaves the other two
+// unfilled: as a package variable they are zero pages the VBMI2 level never
+// touches.
 type lookupsAVX2 struct {
 	eolLastChar    [256]uint32
-	shufExpand     [65536][32]byte  // huge 2MB table
-	expandMergemix [33 * 2][32]int8 // not used in AVX3
+	shufExpand     [65536][32]byte  // huge 2MB table, AVX2 level only
+	expandMergemix [33 * 2][32]int8 // AVX2 level only (not used in AVX3)
 }
 
-// initAVX2Encoder builds the tables and vector constants used by the AVX2
-// kernel. Only call it when AVX2 is available: constructing the vectors below
-// emits VEX-encoded instructions that fault on pre-AVX CPUs.
-func initAVX2Encoder() {
-	encoderLUT = lookupsAVX2{}
+// initAVX2Encoder is the port of the C++ encoder_avx2_lut: it builds the
+// tables and vector constants encodeSIMDAVX2 uses at level L. Only call it
+// when AVX2 is available: constructing the vectors below emits VEX-encoded
+// instructions that fault on pre-AVX CPUs.
+func initAVX2Encoder[L isa]() {
+	fillEOLLastChar(&encoderLUT.eolLastChar)
+	if useISA[L]() < isaLevelVBMI2 { // use_isa < ISA_LEVEL_VBMI2
+		fillExpandLUTs(&encoderLUT)
+	}
 
-	// fill eolLastChar table
+	encoderSpecialLUT = archsimd.LoadInt8x32([]int8{
+		'\n' - 42, -42, ' ' - 42, '=' - 42, -42, '\r' - 42, -42, -42, '\n' - 42, '\t' - 42, '\x00' - 42, '=' - 42, '.' - 42, '\r' - 42, -42, '\x00' - 42,
+		'\n' - 42, -42, ' ' - 42, '=' - 42, -42, '\r' - 42, -42, -42, '\n' - 42, '\t' - 42, '\x00' - 42, '=' - 42, '.' - 42, '\r' - 42, -42, '\x00' - 42,
+	})
+	broadcast42 = archsimd.BroadcastInt8x32(42)
+	broadcast106 = archsimd.BroadcastInt8x32(42 + 64)
+	broadcast64 = archsimd.BroadcastInt8x32(64)
+	// shared with the decoder, whose setup sets it too; set here so the encoder
+	// doesn't depend on the decoder's setup having run
+	broadcastEQ = archsimd.BroadcastInt8x32('=')
+
+	// first byte of a line gets saturated offset to also catch tab/space/dot
+	firstCharAdj = archsimd.LoadInt8x32([]int8{88, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
+}
+
+// fillEOLLastChar is the C++ fill_eolLastChar.
+func fillEOLLastChar(table *[256]uint32) {
 	for n := 0; n < 256; n++ {
 		if n == 214+'\t' || n == 214+' ' || n == 214+'\x00' || n == 214+'\n' || n == 214+'\r' || n == '='-42 {
 			// escaped: =, char+64, \r, \n (4 bytes); the 0x0a in byte 3 naturally sets bit 27
-			encoderLUT.eolLastChar[n] = uint32((((n + 42 + 64) & 0xff) << 8) + 0x0a0d003d)
+			table[n] = uint32((((n + 42 + 64) & 0xff) << 8) + 0x0a0d003d)
 		} else {
 			// not escaped: char, \r, \n (3 bytes)
-			encoderLUT.eolLastChar[n] = uint32(((n + 42) & 0xff) + 0x0a0d00)
+			table[n] = uint32(((n + 42) & 0xff) + 0x0a0d00)
 		}
 	}
+}
+
+// fillExpandLUTs fills the shufExpand and expandMergemix tables, which only
+// the AVX2 level uses.
+func fillExpandLUTs(lut *lookupsAVX2) {
 
 	// fill shufExpand table
 	for i := 0; i < 65536; i++ {
@@ -63,7 +103,7 @@ func initAVX2Encoder() {
 		for ; p < 16; p++ {
 			res[16+p] = 0x40 // arbitrary value (top bit cannot be set)
 		}
-		encoderLUT.shufExpand[i] = res
+		lut.shufExpand[i] = res
 	}
 
 	// fill expandMergemix table
@@ -74,9 +114,9 @@ func initAVX2Encoder() {
 		}
 		for j := 0; j < 32; j++ {
 			if n >= j {
-				encoderLUT.expandMergemix[i*2][j] = -1 // 0xff as int8
+				lut.expandMergemix[i*2][j] = -1 // 0xff as int8
 			} else {
-				encoderLUT.expandMergemix[i*2][j] = 0
+				lut.expandMergemix[i*2][j] = 0
 			}
 			// C++ formula: '='*(n==j) + 64*(n==j-1) + 42*(n!=j)
 			// The terms are additive: when n==j-1, n!=j is also true, giving 64+42=106
@@ -88,32 +128,46 @@ func initAVX2Encoder() {
 			} else {
 				val = 42
 			}
-			encoderLUT.expandMergemix[i*2+1][j] = val
+			lut.expandMergemix[i*2+1][j] = val
 		}
 	}
-
-	encoderSpecialLUT = archsimd.LoadInt8x32([]int8{
-		'\n' - 42, -42, ' ' - 42, '=' - 42, -42, '\r' - 42, -42, -42, '\n' - 42, '\t' - 42, '\x00' - 42, '=' - 42, '.' - 42, '\r' - 42, -42, '\x00' - 42,
-		'\n' - 42, -42, ' ' - 42, '=' - 42, -42, '\r' - 42, -42, -42, '\n' - 42, '\t' - 42, '\x00' - 42, '=' - 42, '.' - 42, '\r' - 42, -42, '\x00' - 42,
-	})
-	broadcast42 = archsimd.BroadcastInt8x32(42)
-	broadcast106 = archsimd.BroadcastInt8x32(42 + 64)
-
-	// first byte of a line gets saturated offset to also catch tab/space/dot
-	firstCharAdj = archsimd.LoadInt8x32([]int8{88, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
 }
 
-// encodeSIMDAVX2 performs the AVX2 SIMD encoding kernel.
+// encInputOffset is the C++ INPUT_OFFSET (YMM_SIZE*4 + 1 - 1, the -1 turning
+// its <= into <): the SIMD loop runs, and an end-of-line reloads, only while
+// more than this many bytes of src remain. That leaves room for a chunk and an
+// end-of-line reload, and means a line the kernel ends always has input after
+// it, so its line break is never the last thing written.
+const encInputOffset = 32 * 4
+
+// encodeSIMDAVX2 is the port of the C++ do_encode_avx2. The ISA level L is
+// fixed when the code compiles; see isa.
 // It returns how many source bytes were consumed, how many destination bytes
 // were written, and the column the next byte starts at.
-func encodeSIMDAVX2(lineSize, column int, src, dest []byte) (consumed, written, col int) {
+//
+// At the VBMI2 level the C++ branches on use_isa >= ISA_LEVEL_AVX3 and
+// use_isa >= ISA_LEVEL_VBMI2 are taken, each marked below with its C++
+// condition. Where the C++ VBMI2 code uses PDEP/PEXT, the port calls
+// expandMasks, and where the C++ has GCC inline asm for amd64, the port
+// follows its plain-C branch.
+func encodeSIMDAVX2[L isa](lineSize, column int, src, dest []byte) (consumed, written, col int) {
+	avx3 := useISA[L]() >= isaLevelAVX3   // use_isa >= ISA_LEVEL_AVX3
+	vbmi2 := useISA[L]() >= isaLevelVBMI2 // use_isa >= ISA_LEVEL_VBMI2
+
+	// The compiler only fuses archsimd's emulated Merge form into AVX-512
+	// masked instructions in code it knows runs on AVX-512. A check of the CPU
+	// feature tells it so for everything after; at the AVX2 level vbmi2 is a
+	// constant false and the check is compiled out.
+	if vbmi2 && !archsimd.X86.AVX512VBMI2() {
+		panic("rapidyenc: VBMI2 encode kernel called on a CPU without AVX-512 VBMI2")
+	}
+
 	const vecSize = 32
 	const chunk = vecSize * 2 // 64 bytes per iteration
 	length := len(src)
 
-	// Need at least chunk+1 bytes for the SIMD loop to operate safely.
-	// The extra 1 is for the fast-path shifted load (1 byte before current position).
-	if length <= chunk+1 || lineSize < 16 {
+	// The SIMD loop only runs while more than encInputOffset bytes remain.
+	if length <= encInputOffset || lineSize < 16 {
 		return 0, 0, column
 	}
 
@@ -191,10 +245,8 @@ func encodeSIMDAVX2(lineSize, column int, src, dest []byte) (consumed, written, 
 		}
 	}
 
-	// Main SIMD loop
-	// endPos: the SIMD loop needs room for the current chunk (64) plus
-	// a possible EOL reload (65 more bytes), so we stop at length - chunk - 1.
-	endPos := length - chunk - 1
+	// Main SIMD loop, while more than encInputOffset bytes remain
+	endPos := length - encInputOffset
 
 	var cmpA, cmpB archsimd.Mask8x32
 	var dataA, dataB archsimd.Int8x32
@@ -205,7 +257,7 @@ func encodeSIMDAVX2(lineSize, column int, src, dest []byte) (consumed, written, 
 	var readPos int
 	var zeroI8 archsimd.Int8x32 // zero vector for sign-bit comparisons
 
-	for pos+chunk <= endPos {
+	for pos < endPos {
 		readPos = pos
 		dataA = archsimd.LoadUint8x32(src[readPos:]).AsInt8x32()
 		dataB = archsimd.LoadUint8x32(src[readPos+vecSize:]).AsInt8x32()
@@ -214,6 +266,10 @@ func encodeSIMDAVX2(lineSize, column int, src, dest []byte) (consumed, written, 
 		// search for special chars
 		cmpA = dataA.Equal(encoderSpecialLUT.PermuteOrZeroGrouped(dataA.Abs()))
 		cmpB = dataB.Equal(encoderSpecialLUT.PermuteOrZeroGrouped(dataB.Abs()))
+
+		if avx3 { // use_isa >= ISA_LEVEL_AVX3
+			dataA, dataB = encodeOffsetAVX3(dataA, dataB, cmpA, cmpB)
+		}
 
 	processMasks:
 		readPos = pos - chunk // recompute for current batch (needed after EOL reload)
@@ -226,44 +282,62 @@ func encodeSIMDAVX2(lineSize, column int, src, dest []byte) (consumed, written, 
 		if maskBitsA|maskBitsB > 1 {
 			// slow path: multiple escape characters
 			m1 := maskA & 0xffff
-			m2 := (maskA >> 11) & 0x1fffe0
 			m3 := maskB & 0xffff
-			m4 := (maskB >> 11) & 0x1fffe0
-			var shuf1A, shuf2A, shuf1B, shuf2B archsimd.Int8x32
 			var data1A, data2A, data1B, data2B archsimd.Uint8x32
+			var signMask1A, signMask2A, signMask1B, signMask2B archsimd.Mask8x32 // not set in VBMI2 path
+			var eqMaskA, eqMaskB uint64                                          // only set in VBMI2 path
 
-			// add +42 (or +106 for escaped chars)
-			dataA = dataA.Add(broadcast106.Merge(broadcast42, cmpA))
-			dataB = dataB.Add(broadcast106.Merge(broadcast42, cmpB))
+			if vbmi2 { // use_isa >= ISA_LEVEL_VBMI2
+				var xm1, xm2, xm3, xm4 uint32
+				xm1, xm2, eqMaskA = expandMasks(maskA)
+				xm3, xm4, eqMaskB = expandMasks(maskB)
 
-			// duplicate halves: data1 = both lanes contain low half, data2 = both contain high half
-			data1A = dataA.ConcatPermute128Scalars(0, 0, dataA).AsUint8x32()
-			data1B = dataB.ConcatPermute128Scalars(0, 0, dataB).AsUint8x32()
-			data2A = dataA.ConcatPermute128Scalars(1, 1, dataA).AsUint8x32()
-			data2B = dataB.ConcatPermute128Scalars(1, 1, dataB).AsUint8x32()
+				// _mm256_mask_expand_epi8 with '=' where the mask is clear. The
+				// C++ moves the top half down with an extract; a lane permute
+				// does the same, as the AVX2 path below does.
+				data1A = expandEQ(dataA, xm1)
+				data2A = expandEQ(dataA.ConcatPermute128Scalars(1, 1, dataA), xm2)
+				data1B = expandEQ(dataB, xm3)
+				data2B = expandEQ(dataB.ConcatPermute128Scalars(1, 1, dataB), xm4)
+			} else {
+				if !avx3 { // use_isa < ISA_LEVEL_AVX3
+					// add +42 (or +106 for escaped chars)
+					dataA = dataA.Add(broadcast106.Merge(broadcast42, cmpA))
+					dataB = dataB.Add(broadcast106.Merge(broadcast42, cmpB))
+				}
 
-			shuf1A = archsimd.LoadUint8x32Array(&encoderLUT.shufExpand[m1]).AsInt8x32()
-			shuf2A = archsimd.LoadUint8x32Array(&encoderLUT.shufExpand[m2>>5]).AsInt8x32()
-			shuf1B = archsimd.LoadUint8x32Array(&encoderLUT.shufExpand[m3]).AsInt8x32()
-			shuf2B = archsimd.LoadUint8x32Array(&encoderLUT.shufExpand[m4>>5]).AsInt8x32()
+				m2 := (maskA >> 11) & 0x1fffe0
+				m4 := (maskB >> 11) & 0x1fffe0
 
-			// sign-bit masks: Less(zero) gives TRUE where byte < 0 (high bit set)
-			signMask1A := shuf1A.Less(zeroI8)
-			signMask2A := shuf2A.Less(zeroI8)
-			signMask1B := shuf1B.Less(zeroI8)
-			signMask2B := shuf2B.Less(zeroI8)
+				// duplicate halves: data1 = both lanes contain low half, data2 = both contain high half
+				data1A = dataA.ConcatPermute128Scalars(0, 0, dataA).AsUint8x32()
+				data1B = dataB.ConcatPermute128Scalars(0, 0, dataB).AsUint8x32()
+				data2A = dataA.ConcatPermute128Scalars(1, 1, dataA).AsUint8x32()
+				data2B = dataB.ConcatPermute128Scalars(1, 1, dataB).AsUint8x32()
 
-			// expand
-			data1A = data1A.PermuteOrZeroGrouped(shuf1A)
-			data2A = data2A.PermuteOrZeroGrouped(shuf2A)
-			data1B = data1B.PermuteOrZeroGrouped(shuf1B)
-			data2B = data2B.PermuteOrZeroGrouped(shuf2B)
+				shuf1A := archsimd.LoadUint8x32Array(&encoderLUT.shufExpand[m1]).AsInt8x32()
+				shuf2A := archsimd.LoadUint8x32Array(&encoderLUT.shufExpand[m2>>5]).AsInt8x32()
+				shuf1B := archsimd.LoadUint8x32Array(&encoderLUT.shufExpand[m3]).AsInt8x32()
+				shuf2B := archsimd.LoadUint8x32Array(&encoderLUT.shufExpand[m4>>5]).AsInt8x32()
 
-			// add in '=' where shuf has high bit set (escape marker positions)
-			data1A = broadcastEQ.AsUint8x32().Merge(data1A, signMask1A)
-			data2A = broadcastEQ.AsUint8x32().Merge(data2A, signMask2A)
-			data1B = broadcastEQ.AsUint8x32().Merge(data1B, signMask1B)
-			data2B = broadcastEQ.AsUint8x32().Merge(data2B, signMask2B)
+				// sign-bit masks: Less(zero) gives TRUE where byte < 0 (high bit set)
+				signMask1A = shuf1A.Less(zeroI8)
+				signMask2A = shuf2A.Less(zeroI8)
+				signMask1B = shuf1B.Less(zeroI8)
+				signMask2B = shuf2B.Less(zeroI8)
+
+				// expand
+				data1A = data1A.PermuteOrZeroGrouped(shuf1A)
+				data2A = data2A.PermuteOrZeroGrouped(shuf2A)
+				data1B = data1B.PermuteOrZeroGrouped(shuf1B)
+				data2B = data2B.PermuteOrZeroGrouped(shuf2B)
+
+				// add in '=' where shuf has high bit set (escape marker positions)
+				data1A = broadcastEQ.AsUint8x32().Merge(data1A, signMask1A)
+				data2A = broadcastEQ.AsUint8x32().Merge(data2A, signMask2A)
+				data1B = broadcastEQ.AsUint8x32().Merge(data1B, signMask1B)
+				data2B = broadcastEQ.AsUint8x32().Merge(data2B, signMask2B)
+			}
 
 			shuf1Len := bits.OnesCount32(m1) + 16
 			shuf3Len := bits.OnesCount32(m3) + 16
@@ -280,23 +354,48 @@ func encodeSIMDAVX2(lineSize, column int, src, dest []byte) (consumed, written, 
 				var eqMask uint64
 				shiftAmt := maskBitsB + vecSize - 1 - col
 				if shiftAmt < 0 {
-					eqMask = uint64(signMask1A.ToBits()) | (uint64(signMask2A.ToBits()) << shuf1Len)
-					pos += maskBitsB
+					if vbmi2 { // use_isa >= ISA_LEVEL_VBMI2
+						eqMask = eqMaskA
+					} else {
+						eqMask = uint64(signMask1A.ToBits()) | (uint64(signMask2A.ToBits()) << shuf1Len)
+					}
+					if !vbmi2 { // use_isa < ISA_LEVEL_VBMI2
+						pos += maskBitsB
+					} else {
+						pos -= vecSize
+					}
 					shiftAmt += outputBytesA
 				} else {
-					eqMask = uint64(signMask1B.ToBits()) | (uint64(signMask2B.ToBits()) << shuf3Len)
+					if vbmi2 { // use_isa >= ISA_LEVEL_VBMI2
+						eqMask = eqMaskB
+					} else {
+						eqMask = uint64(signMask1B.ToBits()) | (uint64(signMask2B.ToBits()) << shuf3Len)
+					}
 				}
 
+				// The VBMI2 eqMask has a bit set for each data byte, where the
+				// AVX2 one has it set for each '=', so the two revert the
+				// opposite way.
 				eqMask >>= shiftAmt
 				bitCount := bits.OnesCount64(eqMask)
-				pos += bitCount
-				revert := col + int(eqMask&1)
-				wp -= revert
-				pos -= revert
+				if vbmi2 { // use_isa >= ISA_LEVEL_VBMI2
+					pos -= bitCount
+					wp -= col
+					if eqMask&1 != 1 {
+						wp--
+					} else {
+						pos++
+					}
+				} else {
+					pos += bitCount
+					revert := col + int(eqMask&1)
+					wp -= revert
+					pos -= revert
+				}
 
 				// EOL handling + reload
 				var loaded bool
-				pos, col, wp, dataA, dataB, cmpA, cmpB, loaded = encodeEOLHandle(src, pos, col, wp, dest, lineSizeOffset)
+				pos, col, wp, dataA, dataB, cmpA, cmpB, loaded = encodeEOLHandle[L](src, pos, col, wp, dest, lineSizeOffset)
 				if !loaded {
 					break
 				}
@@ -308,43 +407,61 @@ func encodeSIMDAVX2(lineSize, column int, src, dest []byte) (consumed, written, 
 		// fast path: at most 1 escape character per vector
 		maskBitsB += vecSize
 
-		bitIndexA = bits.LeadingZeros32(maskA)
-		bitIndexB = bits.LeadingZeros32(maskB)
+		if avx3 { // use_isa >= ISA_LEVEL_AVX3
+			// Only the use_isa >= ISA_LEVEL_VBMI2 form is ported; see isa.
+			// Expand with ~mask leaves a gap at the escaped byte, filled with
+			// '='; the byte pushed out of the vector is stored after it.
+			dataTop := dataA.GetHi()
+			expandEQ(dataA, ^maskA).Store(dest[wp:])
+			dest[wp+vecSize] = byte(dataTop.GetElem(15))
+			wp += outputBytesA
 
-		mergeMaskA := archsimd.LoadInt8x32Array(&encoderLUT.expandMergemix[bitIndexA*2])
-		mergeMaskB := archsimd.LoadInt8x32Array(&encoderLUT.expandMergemix[bitIndexB*2])
+			dataTop = dataB.GetHi()
+			expandEQ(dataB, ^maskB).Store(dest[wp:])
+			dest[wp+vecSize] = byte(dataTop.GetElem(15))
+			wp += maskBitsB
+		} else {
+			bitIndexA = bits.LeadingZeros32(maskA)
+			bitIndexB = bits.LeadingZeros32(maskB)
 
-		// load shifted data (data at position -1, for insertion of '=' before the escaped byte)
-		dataAShifted := archsimd.LoadUint8x32(src[readPos-1:]).AsInt8x32()
-		dataBShifted := archsimd.LoadUint8x32(src[readPos+vecSize-1:]).AsInt8x32()
+			mergeMaskA := archsimd.LoadInt8x32Array(&encoderLUT.expandMergemix[bitIndexA*2])
+			mergeMaskB := archsimd.LoadInt8x32Array(&encoderLUT.expandMergemix[bitIndexB*2])
 
-		// clear space for '=' char: dataA = dataA & ~cmpA
-		dataA = dataA.AndNot(cmpA.ToInt8x32())
-		// blend shifted and original data based on merge mask
-		dataA = dataA.Merge(dataAShifted, mergeMaskA.ToMask())
-		// add offset (42, or '=' + 64 at escape position)
-		addA := archsimd.LoadInt8x32Array(&encoderLUT.expandMergemix[bitIndexA*2+1])
-		dataA = dataA.Add(addA)
-		dataA.AsUint8x32().Store(dest[wp:])
+			// load shifted data (data at position -1, for insertion of '=' before the escaped byte)
+			dataAShifted := archsimd.LoadUint8x32(src[readPos-1:]).AsInt8x32()
+			dataBShifted := archsimd.LoadUint8x32(src[readPos+vecSize-1:]).AsInt8x32()
 
-		// handle the extra byte that spills past the 32-byte store
-		dest[wp+vecSize] = src[pos-1-vecSize] + 42 + byte(64)&byte(maskA>>(vecSize-1-6))
-		wp += outputBytesA
+			// clear space for '=' char: dataA = dataA & ~cmpA
+			dataA = dataA.AndNot(cmpA.ToInt8x32())
+			// blend shifted and original data based on merge mask
+			dataA = dataA.Merge(dataAShifted, mergeMaskA.ToMask())
+			// add offset (42, or '=' + 64 at escape position)
+			addA := archsimd.LoadInt8x32Array(&encoderLUT.expandMergemix[bitIndexA*2+1])
+			dataA = dataA.Add(addA)
+			dataA.AsUint8x32().Store(dest[wp:])
 
-		// same for dataB
-		dataB = dataB.AndNot(cmpB.ToInt8x32())
-		dataB = dataB.Merge(dataBShifted, mergeMaskB.ToMask())
-		dataB = dataB.Add(archsimd.LoadInt8x32Array(&encoderLUT.expandMergemix[bitIndexB*2+1]))
-		dataB.AsUint8x32().Store(dest[wp:])
+			// handle the extra byte that spills past the 32-byte store
+			dest[wp+vecSize] = src[pos-1-vecSize] + 42 + byte(64)&byte(maskA>>(vecSize-1-6))
+			wp += outputBytesA
 
-		dest[wp+vecSize] = src[pos-1] + 42 + byte(64)&byte(maskB>>(vecSize-1-6))
-		wp += maskBitsB
+			// same for dataB
+			dataB = dataB.AndNot(cmpB.ToInt8x32())
+			dataB = dataB.Merge(dataBShifted, mergeMaskB.ToMask())
+			dataB = dataB.Add(archsimd.LoadInt8x32Array(&encoderLUT.expandMergemix[bitIndexB*2+1]))
+			dataB.AsUint8x32().Store(dest[wp:])
+
+			dest[wp+vecSize] = src[pos-1] + 42 + byte(64)&byte(maskB>>(vecSize-1-6))
+			wp += maskBitsB
+		}
 
 		col += outputBytesA + maskBitsB
 
 		if col >= 0 {
 			// EOL handling for fast path
 			if col > maskBitsB {
+				if avx3 { // use_isa >= ISA_LEVEL_AVX3
+					bitIndexA = bits.LeadingZeros32(maskA)
+				}
 				bitIndexA += 1 + maskBitsB
 				pos += maskBitsB - vecSize
 				if col == bitIndexA {
@@ -354,6 +471,9 @@ func encodeSIMDAVX2(lineSize, column int, src, dest []byte) (consumed, written, 
 					pos++
 				}
 			} else {
+				if avx3 { // use_isa >= ISA_LEVEL_AVX3
+					bitIndexB = bits.LeadingZeros32(maskB)
+				}
 				bitIndexB++
 				if col == bitIndexB {
 					wp--
@@ -365,7 +485,7 @@ func encodeSIMDAVX2(lineSize, column int, src, dest []byte) (consumed, written, 
 			wp -= col
 
 			var loaded bool
-			pos, col, wp, dataA, dataB, cmpA, cmpB, loaded = encodeEOLHandle(src, pos, col, wp, dest, lineSizeOffset)
+			pos, col, wp, dataA, dataB, cmpA, cmpB, loaded = encodeEOLHandle[L](src, pos, col, wp, dest, lineSizeOffset)
 			if !loaded {
 				break
 			}
@@ -377,8 +497,9 @@ func encodeSIMDAVX2(lineSize, column int, src, dest []byte) (consumed, written, 
 }
 
 // encodeEOLHandle handles end-of-line processing and prepares next iteration.
-// It writes the EOL character and reloads the next two vectors.
-func encodeEOLHandle(
+// It writes the EOL character and reloads the next two vectors. L is the ISA
+// level of the calling encodeSIMDAVX2.
+func encodeEOLHandle[L isa](
 	src []byte, pos, col, wp int, dest []byte, lineSizeOffset int,
 ) (int, int, int, archsimd.Int8x32, archsimd.Int8x32, archsimd.Mask8x32, archsimd.Mask8x32, bool) {
 	const vecSize = 32
@@ -394,9 +515,11 @@ func encodeEOLHandle(
 	wp += 3 + int(eolChar>>27)
 	col = lineSizeOffset
 
-	// Check if we've exhausted the SIMD-processable range
-	endPos := len(src) - chunk - 1
-	if pos >= endPos {
+	// Reload only while more than encInputOffset bytes remain, as the main
+	// loop runs. Each read then ends at least a chunk before the end of src, so
+	// src[pos], the last character of the line just ended, always has at least
+	// a chunk of input after it.
+	if pos >= len(src)-encInputOffset {
 		pos++
 		var zeroVec archsimd.Int8x32
 		var zeroMask archsimd.Mask8x32
@@ -414,5 +537,28 @@ func encodeEOLHandle(
 	cmpA := dataA.Equal(encoderSpecialLUT.PermuteOrZeroGrouped(dataA.Abs().AddSaturated(firstCharAdj)))
 	cmpB := dataB.Equal(encoderSpecialLUT.PermuteOrZeroGrouped(dataB.Abs()))
 
+	if useISA[L]() >= isaLevelAVX3 { // use_isa >= ISA_LEVEL_AVX3
+		dataA, dataB = encodeOffsetAVX3(dataA, dataB, cmpA, cmpB)
+	}
+
 	return pos, col, wp, dataA, dataB, cmpA, cmpB, true
+}
+
+// encodeOffsetAVX3 is the C++ AVX3 escape step: add 42 to the data early and
+// set bit 6 (add 64) where a byte needs escaping. The C++ does the second part
+// with one ternary logic instruction, data | (cmp & 64), which archsimd has no
+// method for.
+func encodeOffsetAVX3(dataA, dataB archsimd.Int8x32, cmpA, cmpB archsimd.Mask8x32) (archsimd.Int8x32, archsimd.Int8x32) {
+	dataA = dataA.Add(broadcast42).Or(cmpA.ToInt8x32().And(broadcast64))
+	dataB = dataB.Add(broadcast42).Or(cmpB.ToInt8x32().And(broadcast64))
+	return dataA, dataB
+}
+
+// expandEQ is the C++ _mm256_mask_expand_epi8(_mm256_set1_epi8('='), mask,
+// data): the low bytes of data spread out to the set bits of mask, with '='
+// in the clear ones. Go 1.27 has no rule to fuse Merge into a merge-masked
+// VPEXPANDB, so this compiles to a zeroing VPEXPANDB and a blend.
+func expandEQ(data archsimd.Int8x32, mask uint32) archsimd.Uint8x32 {
+	k := archsimd.Mask8x32FromBits(mask)
+	return data.Expand(k).Merge(broadcastEQ, k).AsUint8x32()
 }
