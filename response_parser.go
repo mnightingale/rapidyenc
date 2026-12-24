@@ -19,6 +19,9 @@ type responseParser struct {
 	sinkPlaced   bool  // sinkBase and sinkLimit are set for this body
 	sinkBase     int64 // sink position of the body's first byte
 	sinkLimit    int64 // sink position no write reaches, -1 for none
+	bodyStart    int64 // BytesProduced when the current yEnc body started
+	bodyErr      error // what was wrong with an earlier yEnc body
+	laterBody    bool  // an earlier yEnc body has ended; stays set
 	yenc         bodyDecoder
 	eof          bool
 	body         bool
@@ -27,12 +30,8 @@ type responseParser struct {
 	hasBegin     bool
 	hasEnd       bool
 	hasCrc       bool
-	hasEmptyLine bool   // for article requests has the empty line separating headers and body been seen
-	oversized    bool   // the body outgrew maxBodySize and was discarded
-	multiBody    bool   // more than one yEnc body has started in this response
-	bodyBytes    int64  // decoded bytes produced in the current yEnc body
-	bodyCRC      uint32 // CRC32 of the current yEnc body
-	bodyErr      error  // first validation error from an earlier yEnc body in this response
+	hasEmptyLine bool // for article requests has the empty line separating headers and body been seen
+	oversized    bool // the body outgrew maxBodySize and was discarded
 	fileName     string // the last =ybegin name, kept across responses
 }
 
@@ -68,35 +67,54 @@ func (p *responseParser) metaError() error {
 	return nil
 }
 
+// checkBody checks the current yEnc body against its own headers and trailer.
 func (p *responseParser) checkBody() error {
 	if !p.hasBegin {
 		return fmt.Errorf("[rapidyenc] end of article without finding \"=ybegin\" header: %w", ErrDataMissing)
 	}
 	if !p.hasEnd {
-		return fmt.Errorf("[rapidyenc] end of article without finding \"=yend\" trailer: %w", ErrDataCorruption)
+		return fmt.Errorf("[rapidyenc] yEnc body without a \"=yend\" trailer: %w", ErrDataCorruption)
 	}
-	if (!p.hasPart && p.r.Metadata.FileSize > 0 && p.r.Metadata.FileSize != p.bodyBytes) || (p.hasPart && p.r.Metadata.PartSize != p.bodyBytes) {
-		return fmt.Errorf("[rapidyenc] expected size %d but got %d: %w", p.r.Metadata.PartSize, p.bodyBytes, ErrDataCorruption)
+	size := p.r.Metadata.BytesProduced - p.bodyStart
+	if p.bodyStart > 0 && (size > 0 || p.hasPart) {
+		// Data may hold only one body, and Offset and PartSize have to stay its own
+		return fmt.Errorf("[rapidyenc] a second body in one response: %w", ErrDataCorruption)
 	}
-	if p.hasCrc && p.r.Metadata.ExpectedCRC != p.bodyCRC {
-		return fmt.Errorf("[rapidyenc] expected decoded data to have CRC32 hash %#08x but got %#08x: %w", p.r.Metadata.ExpectedCRC, p.bodyCRC, ErrCrcMismatch)
+	if (!p.hasPart && p.r.Metadata.FileSize > 0 && p.r.Metadata.FileSize != size) || (p.hasPart && p.r.Metadata.PartSize != size) {
+		return fmt.Errorf("[rapidyenc] expected size %d but got %d: %w", p.r.Metadata.PartSize, size, ErrDataCorruption)
+	}
+	// Only one body can have data here, so its CRC is that of the response
+	var crc uint32
+	if size > 0 {
+		crc = p.r.Metadata.CRC
+	}
+	if p.hasCrc && p.r.Metadata.ExpectedCRC != crc {
+		return fmt.Errorf("[rapidyenc] expected decoded data to have CRC32 hash %#08x but got %#08x: %w", p.r.Metadata.ExpectedCRC, crc, ErrCrcMismatch)
 	}
 	return nil
 }
 
-// finishPreviousBody validates a completed or abandoned body before a new one
-// begins in the same response, preserving the first error and resetting
-// per-body trailer state so a new body cannot inherit an earlier =yend.
-func (p *responseParser) finishPreviousBody() {
+// finishBody is called before a =ybegin or =ypart line is read. A body that had
+// data or a =yend ends there: it is checked while its metadata is still there,
+// and the trailer state is reset for the next one. Without either, the line adds
+// to the headers of the same body, like a =ypart after its =ybegin.
+func (p *responseParser) finishBody() {
+	if !p.hasEnd && p.r.Metadata.BytesProduced == p.bodyStart {
+		return
+	}
 	if p.bodyErr == nil {
 		p.bodyErr = p.checkBody()
 	}
-	p.multiBody = true
+	p.laterBody = true
+	p.bodyStart = p.r.Metadata.BytesProduced
 	p.hasEnd = false
 	p.hasCrc = false
-	p.bodyBytes = 0
-	p.bodyCRC = 0
-	p.r.Metadata.ExpectedCRC = 0
+	if p.bodyStart == 0 {
+		// An empty body leaves nothing behind. Once there is data, where it
+		// goes stays as it is.
+		p.hasPart, p.partValid = false, false
+		p.r.Metadata.Offset, p.r.Metadata.PartSize = 0, 0
+	}
 }
 
 func (p *responseParser) decode(buf []byte) (read int, err error) {
@@ -381,7 +399,7 @@ func (p *responseParser) placeSink() {
 	if !p.hasSink() {
 		return
 	}
-	if p.sinkPlaced && (p.hasEnd || p.r.Metadata.BytesProduced > 0) {
+	if p.sinkPlaced && p.laterBody {
 		p.rejectSink("a second body in one response")
 		return
 	}
@@ -467,12 +485,6 @@ func (p *responseParser) keep(decoded []byte) {
 	}
 	p.r.Metadata.CRC = crcUpdate(p.r.Metadata.CRC, decoded)
 	p.r.Metadata.BytesProduced += int64(len(decoded))
-	p.bodyBytes += int64(len(decoded))
-	if p.multiBody {
-		p.bodyCRC = crcUpdate(p.bodyCRC, decoded)
-	} else {
-		p.bodyCRC = p.r.Metadata.CRC
-	}
 }
 
 // decodeYenc decodes body data from buf into p.r.Data, or the sink, until buf
@@ -629,13 +641,9 @@ func (p *responseParser) startYencBody() {
 func (p *responseParser) processYencHeader(line []byte) {
 	var err error
 	if bytes.HasPrefix(line, []byte("=ybegin ")) {
+		p.finishBody()
 		if p.hasBegin {
-			p.finishPreviousBody()
 			p.rejectSink("a second =ybegin in one response")
-			p.hasPart = false
-			p.partValid = false
-			p.r.Metadata.PartSize = 0
-			p.r.Metadata.PartNumber = 0
 		}
 		p.hasBegin = true
 		line = line[len("=ybegin"):]
@@ -660,9 +668,7 @@ func (p *responseParser) processYencHeader(line []byte) {
 		}
 	} else if bytes.HasPrefix(line, []byte("=ypart ")) {
 		// =ypart signals start of body data in multi-part files
-		if p.hasPart || p.hasEnd {
-			p.finishPreviousBody()
-		}
+		p.finishBody()
 		if p.hasPart {
 			p.rejectSink("a second =ypart in one response")
 		}
