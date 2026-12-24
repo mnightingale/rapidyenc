@@ -103,8 +103,8 @@ func initNEONEncoder() {
 }
 
 // encSpecialChars marks \0, \n, \r and = in data, which is already offset by 42.
-func encSpecialChars(cmpEq, data archsimd.Uint8x16) archsimd.Uint8x16 {
-	return encSpecialLUT.LookupOrZero(data).Or(cmpEq)
+func encSpecialChars(specialLUT, cmpEq, data archsimd.Uint8x16) archsimd.Uint8x16 {
+	return specialLUT.LookupOrZero(data).Or(cmpEq)
 }
 
 // encExpand applies one shuffle-LUT entry, inserting '=' before escaped bytes.
@@ -115,8 +115,8 @@ func encExpand(data archsimd.Uint8x16, m uint8) archsimd.Uint8x16 {
 
 // encMask packs the comparisons into the reference's 64-bit mask layout:
 // bytes 0..3 hold four bits each of A, bytes 4..7 the same for B
-func encMask(cmpA, cmpB archsimd.Uint8x16) (archsimd.Uint8x16, uint64) {
-	cmpMerge := addPairs(cmpA.And(permuteBitMask), cmpB.And(permuteBitMask))
+func encMask(bitMask, cmpA, cmpB archsimd.Uint8x16) (archsimd.Uint8x16, uint64) {
+	cmpMerge := addPairs(cmpA.And(bitMask), cmpB.And(bitMask))
 	cmpMerge = addPairs(cmpMerge, cmpMerge)
 	return cmpMerge, cmpMerge.ReshapeToUint64s().GetElem(0)
 }
@@ -165,47 +165,181 @@ func encodeNEON(lineSize, column int, src, dest []byte) (consumed, written, col 
 			col++
 		}
 	}
-	if col >= 0 {
-		if col == 0 {
-			pos, p, col = encodeEOLHandlePre(srcP, pos, destP, p, lineSizeOffset)
+	if col > 0 {
+		c := src[pos]
+		pos++
+		dest[p] = '\r'
+		dest[p+1] = '\n'
+		if e := escapedLUT[c]; e != 0 {
+			binary.LittleEndian.PutUint16(dest[p+2:], e)
+			p += 4
+			col = 2 - lineSize + 1
 		} else {
-			c := src[pos]
-			pos++
-			dest[p] = '\r'
-			dest[p+1] = '\n'
-			if e := escapedLUT[c]; e != 0 {
-				binary.LittleEndian.PutUint16(dest[p+2:], e)
-				p += 4
-				col = 2 - lineSize + 1
-			} else {
-				dest[p+2] = c + 42
-				p += 3
-				col = 2 - lineSize
-			}
+			dest[p+2] = c + 42
+			p += 3
+			col = 2 - lineSize
 		}
 	}
 
-	for pos < end {
-		dataA := encLoad(srcP, pos)
-		dataB := encLoad(srcP, pos+encVecSize)
-		pos += encVecSize * 2
+	// vector constants used on every pass
+	eqM42, c42, c64 := broadcastEqM42, broadcast42, broadcast64
+	eq, ff := broadcastEQ, broadcastFF
+	specialLUT, bitMask := encSpecialLUT, permuteBitMask
+	blendPosA, blendPosB := encBlendPosA, encBlendPosB
 
-		// search for special chars
-		cmpEqA := dataA.Equal(broadcastEqM42).ToInt8x16().ToBits()
-		cmpEqB := dataB.Equal(broadcastEqM42).ToInt8x16().ToBits()
-		dataA = dataA.Add(broadcast42)
-		dataB = dataB.Add(broadcast42)
-		cmpA := encSpecialChars(cmpEqA, dataA)
-		cmpB := encSpecialChars(cmpEqB, dataB)
+	for {
+		for col < 0 {
+			if pos >= end {
+				return pos, p, col + lineSize - 1
+			}
 
-		// escaped chars are written as '=' followed by char+64
-		dataA = dataA.Or(cmpA.And(broadcast64))
-		dataB = dataB.Or(cmpB.And(broadcast64))
+			dataA := encLoad(srcP, pos)
+			dataB := encLoad(srcP, pos+encVecSize)
+			pos += encVecSize * 2
 
-		cmpMerge, mask := encMask(cmpA, cmpB)
+			// search for special chars
+			cmpEqA := dataA.Equal(eqM42).ToInt8x16().ToBits()
+			cmpEqB := dataB.Equal(eqM42).ToInt8x16().ToBits()
+			dataA = dataA.Add(c42)
+			dataB = dataB.Add(c42)
+			cmpA := encSpecialChars(specialLUT, cmpEqA, dataA)
+			cmpB := encSpecialChars(specialLUT, cmpEqB, dataB)
+
+			// escaped chars are written as '=' followed by char+64
+			dataA = dataA.Or(cmpA.And(c64))
+			dataB = dataB.Or(cmpB.And(c64))
+
+			cmpMerge, mask := encMask(bitMask, cmpA, cmpB)
+
+			if mask&(mask-1) != 0 {
+				// more than one escape in this chunk: expand via the shuffle LUT
+				mask |= mask >> 8
+				m1 := mask & 0xff
+				m2 := (mask >> 16) & 0xff
+				m3 := (mask >> 32) & 0xff
+				m4 := (mask >> 48) & 0xff
+
+				data1A := encExpand(dataA, uint8(m1))
+				data2A := encExpand(dataA.ConcatShiftBytesRight(dataA, 8), uint8(m2))
+				data1B := encExpand(dataB, uint8(m3))
+				data2B := encExpand(dataB.ConcatShiftBytesRight(dataB, 8), uint8(m4))
+
+				counts := encCounts(cmpMerge, 0x08080808)
+				shuf1Len := int(counts & 0xff)
+				shuf2Len := int((counts >> 8) & 0xff)
+				shuf3Len := int((counts >> 16) & 0xff)
+				shuf4Len := int((counts >> 24) & 0xff)
+				shufTotalLen := int((counts * 0x1010101) >> 24)
+
+				encStore(data1A, destP, p)
+				p += shuf1Len
+				encStore(data2A, destP, p)
+				p += shuf2Len
+				encStore(data1B, destP, p)
+				p += shuf3Len
+				encStore(data2B, destP, p)
+				p += shuf4Len
+				col += shufTotalLen
+
+				if col < 0 {
+					continue
+				}
+
+				// we overflowed - find correct position to revert back to
+				revert := col
+				len2ndHalf := shuf3Len + shuf4Len
+				shiftAmt := len2ndHalf - col - 1
+				var eqMaskHalf uint32
+				if shiftAmt < 0 {
+					eqMaskHalf = (uint32(encExpandLUT[m2]) << shuf1Len) | uint32(encExpandLUT[m1])
+					eqMaskHalf >>= shufTotalLen - col - 1
+					pos += len2ndHalf - 16
+				} else {
+					eqMaskHalf = (uint32(encExpandLUT[m4]) << shuf3Len) | uint32(encExpandLUT[m3])
+					eqMaskHalf >>= shiftAmt
+				}
+				revert += int(eqMaskHalf & 1)
+				pos += bits.OnesCount32(eqMaskHalf)
+				p -= revert
+				pos -= revert
+			} else {
+				// at most one escape: shift the tail along by one byte instead
+				bitIndex := bits.LeadingZeros64(mask)
+				vClz := archsimd.BroadcastUint8x16(uint8(bitIndex &^ 64))
+				blendA := blendPosA.GreaterEqual(vClz)
+				blendB := blendPosB.GreaterEqual(vClz)
+
+				dataAShifted := dataA.ConcatShiftBytesRight(dataA, 15)
+				dataBShifted := dataB.ConcatShiftBytesRight(dataA, 15)
+				outDataA := eq.IfElse(cmpA.Equal(ff), dataA)
+				outDataB := eq.IfElse(cmpB.Equal(ff), dataB)
+				outDataA = outDataA.IfElse(blendA, dataAShifted)
+				outDataB = outDataB.IfElse(blendB, dataBShifted)
+
+				encStore(outDataA, destP, p)
+				encStore(outDataB, destP, p+encVecSize)
+				p += encVecSize * 2
+				// the byte pushed out of dataB by the shift
+				*(*byte)(unsafe.Add(destP, p)) = dataB.GetElem(15)
+				escaped := 0
+				if mask != 0 {
+					escaped = 1
+				}
+				p += escaped
+				col += escaped + encVecSize*2
+
+				if col < 0 {
+					continue
+				}
+
+				// map the 64-bit bit index onto a byte offset from the end
+				bitIndex -= ((bitIndex + 4) >> 4) << 3
+				bitIndex++
+				if col == bitIndex {
+					// this is an escape character, so line will need to overflow
+					p--
+				} else if col > bitIndex {
+					pos++
+				}
+				p -= col
+				pos -= col
+			}
+		}
+
+		// write the last character of the line, the CRLF, and the first 31
+		// characters of the next line
+		oDataA := encLoad(srcP, pos)
+		oDataB := encLoad(srcP, pos+encVecSize)
+
+		// the first two lanes also escape space, tab and a leading dot
+		idx := oDataA.BitsToInt8().Average(encEolIndexBias).ToBits()
+		special := encEolLutLo.LookupOrZero(idx).
+			Or(encEolLutHi.LookupOrZero(idx.Sub(broadcast16))).
+			Or(eqM42.And(idx.GreaterEqual(broadcast32).ToInt8x16().ToBits()))
+		cmpA := special.Equal(oDataA).ToInt8x16().ToBits()
+
+		dataB := oDataB.Add(c42)
+		cmpEqB := oDataB.Equal(eqM42).ToInt8x16().ToBits()
+		cmpB := encSpecialChars(specialLUT, cmpEqB, dataB)
+
+		dataA := oDataA.Add(broadcastNeg106.IfElse(cmpA.Equal(ff), c42))
+		dataB = dataB.Or(cmpB.And(c64))
+
+		cmpMerge, mask := encMask(bitMask, cmpA, cmpB)
+
+		// write out first char + newline
+		firstChar := uint32(dataA.GetElem(0))
+		if mask&1 != 0 {
+			*(*uint32)(unsafe.Add(destP, p)) = (firstChar << 8) | 0x0a0d003d
+			p += 4
+			mask ^= 1
+			cmpMerge = cmpMerge.AndNot(encClearFirstBit)
+		} else {
+			*(*uint32)(unsafe.Add(destP, p)) = firstChar | 0x0a0d00
+			p += 3
+		}
 
 		if mask&(mask-1) != 0 {
-			// more than one escape in this chunk: expand via the shuffle LUT
 			mask |= mask >> 8
 			m1 := mask & 0xff
 			m2 := (mask >> 16) & 0xff
@@ -217,7 +351,10 @@ func encodeNEON(lineSize, column int, src, dest []byte) (consumed, written, col 
 			data1B := encExpand(dataB, uint8(m3))
 			data2B := encExpand(dataB.ConcatShiftBytesRight(dataB, 8), uint8(m4))
 
-			counts := encCounts(cmpMerge, 0x08080808)
+			// shift out processed byte (last char of line)
+			data1A = data1A.ConcatShiftBytesRight(data1A, 1)
+
+			counts := encCounts(cmpMerge, 0x08080807)
 			shuf1Len := int(counts & 0xff)
 			shuf2Len := int((counts >> 8) & 0xff)
 			shuf3Len := int((counts >> 16) & 0xff)
@@ -232,168 +369,31 @@ func encodeNEON(lineSize, column int, src, dest []byte) (consumed, written, col 
 			p += shuf3Len
 			encStore(data2B, destP, p)
 			p += shuf4Len
-			col += shufTotalLen
-
-			if col < 0 {
-				continue
-			}
-
-			// we overflowed - find correct position to revert back to
-			revert := col
-			len2ndHalf := shuf3Len + shuf4Len
-			shiftAmt := len2ndHalf - col - 1
-			var eqMaskHalf uint32
-			if shiftAmt < 0 {
-				eqMaskHalf = (uint32(encExpandLUT[m2]) << shuf1Len) | uint32(encExpandLUT[m1])
-				eqMaskHalf >>= shufTotalLen - col - 1
-				pos += len2ndHalf - 16
-			} else {
-				eqMaskHalf = (uint32(encExpandLUT[m4]) << shuf3Len) | uint32(encExpandLUT[m3])
-				eqMaskHalf >>= shiftAmt
-			}
-			revert += int(eqMaskHalf & 1)
-			pos += bits.OnesCount32(eqMaskHalf)
-			p -= revert
-			pos -= revert
+			col = shufTotalLen + 1 + lineSizeOffset - 32
 		} else {
-			// at most one escape: shift the tail along by one byte instead
 			bitIndex := bits.LeadingZeros64(mask)
 			vClz := archsimd.BroadcastUint8x16(uint8(bitIndex &^ 64))
-			blendA := encBlendPosA.GreaterEqual(vClz)
-			blendB := encBlendPosB.GreaterEqual(vClz)
+			blendA := blendPosA.Greater(vClz)
+			blendB := blendPosB.Greater(vClz)
 
-			dataAShifted := dataA.ConcatShiftBytesRight(dataA, 15)
-			dataBShifted := dataB.ConcatShiftBytesRight(dataA, 15)
-			outDataA := broadcastEQ.IfElse(cmpA.Equal(broadcastFF), dataA)
-			outDataB := broadcastEQ.IfElse(cmpB.Equal(broadcastFF), dataB)
-			outDataA = outDataA.IfElse(blendA, dataAShifted)
-			outDataB = outDataB.IfElse(blendB, dataBShifted)
+			dataAShifted := eq.IfElse(cmpA.Equal(ff), dataA)
+			dataBShifted := eq.IfElse(cmpB.Equal(ff), dataB)
+			dataAShifted = dataBShifted.ConcatShiftBytesRight(dataAShifted, 1)
+			dataBShifted = dataBShifted.ConcatShiftBytesRight(dataBShifted, 1)
+			outDataA := dataAShifted.IfElse(blendA, dataA)
+			outDataB := dataBShifted.IfElse(blendB, dataB)
 
 			encStore(outDataA, destP, p)
 			encStore(outDataB, destP, p+encVecSize)
-			p += encVecSize * 2
-			// the byte pushed out of dataB by the shift
-			*(*byte)(unsafe.Add(destP, p)) = dataB.GetElem(15)
+			p += encVecSize*2 - 1
 			escaped := 0
 			if mask != 0 {
 				escaped = 1
 			}
 			p += escaped
-			col += escaped + encVecSize*2
-
-			if col < 0 {
-				continue
-			}
-
-			// map the 64-bit bit index onto a byte offset from the end
-			bitIndex -= ((bitIndex + 4) >> 4) << 3
-			bitIndex++
-			if col == bitIndex {
-				// this is an escape character, so line will need to overflow
-				p--
-			} else if col > bitIndex {
-				pos++
-			}
-			p -= col
-			pos -= col
+			col = lineSizeOffset + escaped
 		}
 
-		pos, p, col = encodeEOLHandlePre(srcP, pos, destP, p, lineSizeOffset)
+		pos += encVecSize * 2
 	}
-
-	return pos, p, col + lineSize - 1
-}
-
-// encodeEOLHandlePre writes the last character of the line, the CRLF, and the
-// first 31 characters of the next line
-func encodeEOLHandlePre(srcP unsafe.Pointer, pos int, destP unsafe.Pointer, p int, lineSizeOffset int) (int, int, int) {
-	oDataA := encLoad(srcP, pos)
-	oDataB := encLoad(srcP, pos+encVecSize)
-
-	// the first two lanes also escape space, tab and a leading dot
-	idx := oDataA.BitsToInt8().Average(encEolIndexBias).ToBits()
-	special := encEolLutLo.LookupOrZero(idx).
-		Or(encEolLutHi.LookupOrZero(idx.Sub(broadcast16))).
-		Or(broadcastEqM42.And(idx.GreaterEqual(broadcast32).ToInt8x16().ToBits()))
-	cmpA := special.Equal(oDataA).ToInt8x16().ToBits()
-
-	dataB := oDataB.Add(broadcast42)
-	cmpEqB := oDataB.Equal(broadcastEqM42).ToInt8x16().ToBits()
-	cmpB := encSpecialChars(cmpEqB, dataB)
-
-	dataA := oDataA.Add(broadcastNeg106.IfElse(cmpA.Equal(broadcastFF), broadcast42))
-	dataB = dataB.Or(cmpB.And(broadcast64))
-
-	cmpMerge, mask := encMask(cmpA, cmpB)
-
-	// write out first char + newline
-	firstChar := uint32(dataA.GetElem(0))
-	if mask&1 != 0 {
-		*(*uint32)(unsafe.Add(destP, p)) = (firstChar << 8) | 0x0a0d003d
-		p += 4
-		mask ^= 1
-		cmpMerge = cmpMerge.AndNot(encClearFirstBit)
-	} else {
-		*(*uint32)(unsafe.Add(destP, p)) = firstChar | 0x0a0d00
-		p += 3
-	}
-
-	var col int
-	if mask&(mask-1) != 0 {
-		mask |= mask >> 8
-		m1 := mask & 0xff
-		m2 := (mask >> 16) & 0xff
-		m3 := (mask >> 32) & 0xff
-		m4 := (mask >> 48) & 0xff
-
-		data1A := encExpand(dataA, uint8(m1))
-		data2A := encExpand(dataA.ConcatShiftBytesRight(dataA, 8), uint8(m2))
-		data1B := encExpand(dataB, uint8(m3))
-		data2B := encExpand(dataB.ConcatShiftBytesRight(dataB, 8), uint8(m4))
-
-		// shift out processed byte (last char of line)
-		data1A = data1A.ConcatShiftBytesRight(data1A, 1)
-
-		counts := encCounts(cmpMerge, 0x08080807)
-		shuf1Len := int(counts & 0xff)
-		shuf2Len := int((counts >> 8) & 0xff)
-		shuf3Len := int((counts >> 16) & 0xff)
-		shuf4Len := int((counts >> 24) & 0xff)
-		shufTotalLen := int((counts * 0x1010101) >> 24)
-
-		encStore(data1A, destP, p)
-		p += shuf1Len
-		encStore(data2A, destP, p)
-		p += shuf2Len
-		encStore(data1B, destP, p)
-		p += shuf3Len
-		encStore(data2B, destP, p)
-		p += shuf4Len
-		col = shufTotalLen + 1 + lineSizeOffset - 32
-	} else {
-		bitIndex := bits.LeadingZeros64(mask)
-		vClz := archsimd.BroadcastUint8x16(uint8(bitIndex &^ 64))
-		blendA := encBlendPosA.Greater(vClz)
-		blendB := encBlendPosB.Greater(vClz)
-
-		dataAShifted := broadcastEQ.IfElse(cmpA.Equal(broadcastFF), dataA)
-		dataBShifted := broadcastEQ.IfElse(cmpB.Equal(broadcastFF), dataB)
-		dataAShifted = dataBShifted.ConcatShiftBytesRight(dataAShifted, 1)
-		dataBShifted = dataBShifted.ConcatShiftBytesRight(dataBShifted, 1)
-		outDataA := dataAShifted.IfElse(blendA, dataA)
-		outDataB := dataBShifted.IfElse(blendB, dataB)
-
-		encStore(outDataA, destP, p)
-		encStore(outDataB, destP, p+encVecSize)
-		p += encVecSize*2 - 1
-		escaped := 0
-		if mask != 0 {
-			escaped = 1
-		}
-		p += escaped
-		col = lineSizeOffset + escaped
-	}
-
-	pos += encVecSize * 2
-	return pos, p, col
 }
