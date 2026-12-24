@@ -5,6 +5,7 @@ package rapidyenc
 import (
 	"math/bits"
 	"simd/archsimd"
+	"unsafe"
 )
 
 // archEncodeKernels are the amd64 encode kernels. As in the C++ dispatch,
@@ -170,7 +171,12 @@ func encodeSIMDAVX2[L isa](lineSize, column int, src, dest []byte) (consumed, wr
 	if length <= encInputOffset || lineSize < 16 {
 		return 0, 0, column
 	}
+	if len(dest) < maxLength(length, lineSize) {
+		panic("rapidyenc: encode destination too small")
+	}
 
+	srcP := unsafe.Pointer(&src[0])
+	destP := unsafe.Pointer(&dest[0])
 	pos := 0 // read position in src
 	wp := 0  // write position in dest
 	lineSizeOffset := -lineSize + 1
@@ -259,8 +265,8 @@ func encodeSIMDAVX2[L isa](lineSize, column int, src, dest []byte) (consumed, wr
 
 	for pos < endPos {
 		readPos = pos
-		dataA = archsimd.LoadUint8x32(src[readPos:]).AsInt8x32()
-		dataB = archsimd.LoadUint8x32(src[readPos+vecSize:]).AsInt8x32()
+		dataA = encLoad(srcP, readPos)
+		dataB = encLoad(srcP, readPos+vecSize)
 		pos += chunk
 
 		// search for special chars
@@ -341,10 +347,10 @@ func encodeSIMDAVX2[L isa](lineSize, column int, src, dest []byte) (consumed, wr
 
 			shuf1Len := bits.OnesCount32(m1) + 16
 			shuf3Len := bits.OnesCount32(m3) + 16
-			data1A.Store(dest[wp:])
-			data2A.Store(dest[wp+shuf1Len:])
-			data1B.Store(dest[wp+outputBytesA:])
-			data2B.Store(dest[wp+outputBytesA+shuf3Len:])
+			encStore(data1A, destP, wp)
+			encStore(data2A, destP, wp+shuf1Len)
+			encStore(data1B, destP, wp+outputBytesA)
+			encStore(data2B, destP, wp+outputBytesA+shuf3Len)
 			outputBytes := vecSize + outputBytesA + maskBitsB
 			wp += outputBytes
 			col += outputBytes
@@ -395,7 +401,7 @@ func encodeSIMDAVX2[L isa](lineSize, column int, src, dest []byte) (consumed, wr
 
 				// EOL handling + reload
 				var loaded bool
-				pos, col, wp, dataA, dataB, cmpA, cmpB, loaded = encodeEOLHandle[L](src, pos, col, wp, dest, lineSizeOffset)
+				pos, col, wp, dataA, dataB, cmpA, cmpB, loaded = encodeEOLHandle[L](srcP, pos, endPos, wp, destP, lineSizeOffset)
 				if !loaded {
 					break
 				}
@@ -412,13 +418,13 @@ func encodeSIMDAVX2[L isa](lineSize, column int, src, dest []byte) (consumed, wr
 			// Expand with ~mask leaves a gap at the escaped byte, filled with
 			// '='; the byte pushed out of the vector is stored after it.
 			dataTop := dataA.GetHi()
-			expandEQ(dataA, ^maskA).Store(dest[wp:])
-			dest[wp+vecSize] = byte(dataTop.GetElem(15))
+			encStore(expandEQ(dataA, ^maskA), destP, wp)
+			*(*byte)(unsafe.Add(destP, wp+vecSize)) = byte(dataTop.GetElem(15))
 			wp += outputBytesA
 
 			dataTop = dataB.GetHi()
-			expandEQ(dataB, ^maskB).Store(dest[wp:])
-			dest[wp+vecSize] = byte(dataTop.GetElem(15))
+			encStore(expandEQ(dataB, ^maskB), destP, wp)
+			*(*byte)(unsafe.Add(destP, wp+vecSize)) = byte(dataTop.GetElem(15))
 			wp += maskBitsB
 		} else {
 			bitIndexA = bits.LeadingZeros32(maskA)
@@ -428,29 +434,29 @@ func encodeSIMDAVX2[L isa](lineSize, column int, src, dest []byte) (consumed, wr
 			mergeMaskB := archsimd.LoadInt8x32Array(&encoderLUT.expandMergemix[bitIndexB*2])
 
 			// load shifted data (data at position -1, for insertion of '=' before the escaped byte)
-			dataAShifted := archsimd.LoadUint8x32(src[readPos-1:]).AsInt8x32()
-			dataBShifted := archsimd.LoadUint8x32(src[readPos+vecSize-1:]).AsInt8x32()
+			dataAShifted := encLoad(srcP, readPos-1)
+			dataBShifted := encLoad(srcP, readPos+vecSize-1)
 
 			// clear space for '=' char: dataA = dataA & ~cmpA
 			dataA = dataA.AndNot(cmpA.ToInt8x32())
 			// blend shifted and original data based on merge mask
-			dataA = dataA.Merge(dataAShifted, mergeMaskA.ToMask())
+			dataA = dataA.Merge(dataAShifted, mergeMaskA.Less(zeroI8))
 			// add offset (42, or '=' + 64 at escape position)
 			addA := archsimd.LoadInt8x32Array(&encoderLUT.expandMergemix[bitIndexA*2+1])
 			dataA = dataA.Add(addA)
-			dataA.AsUint8x32().Store(dest[wp:])
+			encStore(dataA.AsUint8x32(), destP, wp)
 
 			// handle the extra byte that spills past the 32-byte store
-			dest[wp+vecSize] = src[pos-1-vecSize] + 42 + byte(64)&byte(maskA>>(vecSize-1-6))
+			*(*byte)(unsafe.Add(destP, wp+vecSize)) = *(*byte)(unsafe.Add(srcP, pos-1-vecSize)) + 42 + byte(64)&byte(maskA>>(vecSize-1-6))
 			wp += outputBytesA
 
 			// same for dataB
 			dataB = dataB.AndNot(cmpB.ToInt8x32())
-			dataB = dataB.Merge(dataBShifted, mergeMaskB.ToMask())
+			dataB = dataB.Merge(dataBShifted, mergeMaskB.Less(zeroI8))
 			dataB = dataB.Add(archsimd.LoadInt8x32Array(&encoderLUT.expandMergemix[bitIndexB*2+1]))
-			dataB.AsUint8x32().Store(dest[wp:])
+			encStore(dataB.AsUint8x32(), destP, wp)
 
-			dest[wp+vecSize] = src[pos-1] + 42 + byte(64)&byte(maskB>>(vecSize-1-6))
+			*(*byte)(unsafe.Add(destP, wp+vecSize)) = *(*byte)(unsafe.Add(srcP, pos-1)) + 42 + byte(64)&byte(maskB>>(vecSize-1-6))
 			wp += maskBitsB
 		}
 
@@ -485,7 +491,7 @@ func encodeSIMDAVX2[L isa](lineSize, column int, src, dest []byte) (consumed, wr
 			wp -= col
 
 			var loaded bool
-			pos, col, wp, dataA, dataB, cmpA, cmpB, loaded = encodeEOLHandle[L](src, pos, col, wp, dest, lineSizeOffset)
+			pos, col, wp, dataA, dataB, cmpA, cmpB, loaded = encodeEOLHandle[L](srcP, pos, endPos, wp, destP, lineSizeOffset)
 			if !loaded {
 				break
 			}
@@ -496,30 +502,34 @@ func encodeSIMDAVX2[L isa](lineSize, column int, src, dest []byte) (consumed, wr
 	return pos, wp, col + lineSize - 1
 }
 
+func encLoad(base unsafe.Pointer, off int) archsimd.Int8x32 {
+	return archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(base, off))).AsInt8x32()
+}
+
+func encStore(v archsimd.Uint8x32, base unsafe.Pointer, off int) {
+	v.StoreArray((*[32]uint8)(unsafe.Add(base, off)))
+}
+
 // encodeEOLHandle handles end-of-line processing and prepares next iteration.
 // It writes the EOL character and reloads the next two vectors. L is the ISA
 // level of the calling encodeSIMDAVX2.
 func encodeEOLHandle[L isa](
-	src []byte, pos, col, wp int, dest []byte, lineSizeOffset int,
+	srcP unsafe.Pointer, pos, endPos, wp int, destP unsafe.Pointer, lineSizeOffset int,
 ) (int, int, int, archsimd.Int8x32, archsimd.Int8x32, archsimd.Mask8x32, archsimd.Mask8x32, bool) {
 	const vecSize = 32
 	const chunk = vecSize * 2
 
 	// write EOL character
-	eolChar := encoderLUT.eolLastChar[src[pos]]
-	_ = dest[wp+3]
-	dest[wp] = byte(eolChar)
-	dest[wp+1] = byte(eolChar >> 8)
-	dest[wp+2] = byte(eolChar >> 16)
-	dest[wp+3] = byte(eolChar >> 24)
+	eolChar := encoderLUT.eolLastChar[*(*byte)(unsafe.Add(srcP, pos))]
+	*(*uint32)(unsafe.Add(destP, wp)) = eolChar
 	wp += 3 + int(eolChar>>27)
-	col = lineSizeOffset
+	col := lineSizeOffset
 
 	// Reload only while more than encInputOffset bytes remain, as the main
 	// loop runs. Each read then ends at least a chunk before the end of src, so
 	// src[pos], the last character of the line just ended, always has at least
 	// a chunk of input after it.
-	if pos >= len(src)-encInputOffset {
+	if pos >= endPos {
 		pos++
 		var zeroVec archsimd.Int8x32
 		var zeroMask archsimd.Mask8x32
@@ -527,8 +537,8 @@ func encodeEOLHandle[L isa](
 	}
 
 	// load next vectors for the new line (data starts at pos+1, after the EOL char)
-	dataA := archsimd.LoadUint8x32(src[pos+1:]).AsInt8x32()
-	dataB := archsimd.LoadUint8x32(src[pos+1+vecSize:]).AsInt8x32()
+	dataA := encLoad(srcP, pos+1)
+	dataB := encLoad(srcP, pos+1+vecSize)
 	pos += chunk + 1
 
 	// search for special chars (with first-char adjustment)
