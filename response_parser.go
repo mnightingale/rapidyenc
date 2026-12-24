@@ -27,8 +27,8 @@ type responseParser struct {
 	hasBegin     bool
 	hasEnd       bool
 	hasCrc       bool
-	hasEmptyLine bool   // for article requests has the empty line separating headers and body been seen
-	oversized    bool   // the body outgrew maxBodySize and was discarded
+	hasEmptyLine bool // for article requests has the empty line separating headers and body been seen
+	oversized    bool // the body outgrew maxBodySize and was discarded
 	fileName     string // the last =ybegin name, kept across responses
 }
 
@@ -352,13 +352,16 @@ func (p *responseParser) rejectSink(reason string) {
 	}
 }
 
-// placeSink decides, once per response, where in the sink the body goes and how
-// far it may run, from the headers seen before the body starts.
+// placeSink decides where in the sink the body goes and how far it may run, from
+// the headers seen before the body starts. A =ybegin without part= places the body
+// at the start of the sink; if a =ypart follows before any body bytes, the second
+// call moves the body to that range. Later calls are for a second body, which is
+// rejected.
 func (p *responseParser) placeSink() {
 	if !p.hasSink() {
 		return
 	}
-	if p.sinkPlaced {
+	if p.sinkPlaced && (p.hasEnd || p.r.Metadata.BytesProduced > 0) {
 		p.rejectSink("a second body in one response")
 		return
 	}
