@@ -169,10 +169,14 @@ func TestNNTPPipeline(t *testing.T) {
 }
 
 func TestNNTPCutOff(t *testing.T) {
-	lines := yenc.Encode("x.bin", yenc.Data(yenc.Random, 8192, 9), yenc.Options{})
+	data := yenc.Data(yenc.Random, 8192, 9)
+	lines := yenc.Encode("x.bin", data, yenc.Options{})
 	c := connect(t, [][]string{lines}, fakeserver.Faults{DropInMultiline: map[string]int{"BODY": 5}})
 	c.send(t, "BODY 1")
-	c.next(t, 222, io.ErrUnexpectedEOF)
+	r := c.next(t, 222, io.ErrUnexpectedEOF)
+	if len(r.Data) == 0 || !bytes.HasPrefix(data, r.Data) || r.Metadata.BytesProduced != int64(len(r.Data)) {
+		t.Fatalf("partial body: %d bytes, metadata %+v", len(r.Data), r.Metadata)
+	}
 	if r, err := c.dec.Next(); r != nil || !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("response present=%t, err=%v, want nil and unexpected EOF on the next call", r != nil, err)
 	}
