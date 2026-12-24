@@ -599,7 +599,8 @@ func (p *responseParser) processYencHeader(line []byte) {
 		}
 		p.hasBegin = true
 		line = line[len("=ybegin"):]
-		p.r.Metadata.FileSize, _ = extractInt(line, []byte(" size="))
+		// name= is the last key, so text that looks like a key inside it isn't one
+		attrs, _, _ := bytes.Cut(line, []byte(" name="))
 		if name, err := extractBytes(line, []byte(" name=")); err == nil {
 			// Parts of one file arrive in sequence, so the name rarely changes.
 			if string(name) != p.fileName {
@@ -607,12 +608,13 @@ func (p *responseParser) processYencHeader(line []byte) {
 			}
 			p.r.Metadata.FileName = p.fileName
 		}
-		if p.r.Metadata.PartNumber, err = extractInt(line, []byte(" part=")); err != nil {
+		p.r.Metadata.FileSize, _ = extractInt(attrs, []byte(" size="))
+		if p.r.Metadata.PartNumber, err = extractInt(attrs, []byte(" part=")); err != nil {
 			// Not multi-part, so body starts immediately after =ybegin
 			p.startYencBody()
 			p.r.Metadata.PartSize = p.r.Metadata.FileSize
 		}
-		p.r.Metadata.TotalParts, _ = extractInt(line, []byte(" total="))
+		p.r.Metadata.TotalParts, _ = extractInt(attrs, []byte(" total="))
 		if p.body {
 			p.placeSink()
 		}
