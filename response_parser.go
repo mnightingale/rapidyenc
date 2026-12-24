@@ -27,8 +27,8 @@ type responseParser struct {
 	hasBegin     bool
 	hasEnd       bool
 	hasCrc       bool
-	hasEmptyLine bool // for article requests has the empty line separating headers and body been seen
-	oversized    bool // the body outgrew maxBodySize and was discarded
+	hasEmptyLine bool   // for article requests has the empty line separating headers and body been seen
+	oversized    bool   // the body outgrew maxBodySize and was discarded
 	fileName     string // the last =ybegin name, kept across responses
 }
 
