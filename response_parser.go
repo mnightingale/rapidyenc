@@ -354,10 +354,17 @@ func (p *responseParser) rejectSink(reason string) {
 	}
 }
 
-// placeSink decides, once per response, where in the sink the body goes and how
-// far it may run, from the headers seen before the body starts.
+// placeSink decides where in the sink the body goes and how far it may run, from
+// the headers seen before the body starts. A =ybegin without part= places the body
+// at the start of the sink; if a =ypart follows before any body bytes, the second
+// call moves the body to that range. Later calls are for a second body, which is
+// rejected.
 func (p *responseParser) placeSink() {
-	if !p.hasSink() || p.sinkPlaced {
+	if !p.hasSink() {
+		return
+	}
+	if p.sinkPlaced && (p.hasEnd || p.r.Metadata.BytesProduced > 0) {
+		p.rejectSink("a second body in one response")
 		return
 	}
 	p.sinkPlaced = true
