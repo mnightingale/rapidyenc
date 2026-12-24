@@ -2,6 +2,7 @@ package rapidyenc
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -58,4 +59,36 @@ func TestUUBeginHeaderFromFile(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, FormatUU, response.Metadata.Format)
 	require.NotEmpty(t, response.Metadata.FileName)
+}
+
+// A 60- or 61-byte header starting with 'M' (such as Message-ID) in ARTICLE or
+// HEAD responses must not be mistaken for uuencoded body data.
+func TestUUDetectionIgnoresArticleAndHeadHeaders(t *testing.T) {
+	for _, code := range []int{220, 221} {
+		for n := 33; n <= 36; n++ {
+			h := "Message-ID: <" + strings.Repeat("a", n) + "@example.net>"
+			t.Run(fmt.Sprintf("%d/len=%d", code, len(h)), func(t *testing.T) {
+				wire := fmt.Sprintf("%d response follows\r\n%s\r\n", code, h)
+				if code == 220 {
+					wire += "\r\n=ybegin line=128 size=1 name=f\r\n\x8b\r\n=yend size=1\r\n"
+				}
+				dec := NewDecoder(strings.NewReader(wire + ".\r\n" + followUp))
+				var out bytes.Buffer
+				dec.Expect("article", Sequential(&out))
+
+				resp, err := dec.Next()
+				require.NoError(t, err)
+				if code == 220 {
+					require.Equal(t, FormatYenc, resp.Metadata.Format)
+					require.Equal(t, "a", out.String())
+					require.Equal(t, []string{h, ""}, resp.Metadata.Lines)
+				} else {
+					require.Equal(t, FormatUnknown, resp.Metadata.Format)
+					require.Empty(t, resp.Data)
+					require.Equal(t, []string{h}, resp.Metadata.Lines)
+				}
+				requireFollowUp(t, dec)
+			})
+		}
+	}
 }

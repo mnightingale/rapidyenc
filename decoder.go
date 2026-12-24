@@ -22,6 +22,7 @@ type Decoder struct {
 	hasInFlight    bool             // inFlight is set; a request may itself be nil
 	inFlightFailed bool             // a stream error cut the in-flight response short
 
+	readErr   error // error returned alongside buffered bytes, surfaced once they run out
 	streamErr error // returned by every Next after a stream error
 }
 
@@ -336,7 +337,6 @@ func (d *Decoder) readResponse(response *Response) (started bool, err error) {
 	rb.init()
 	d.parser.reset(response, &d.settings)
 
-	var readErr error
 	empty := 0
 	for {
 		if rb.start < rb.end {
@@ -360,13 +360,13 @@ func (d *Decoder) readResponse(response *Response) (started bool, err error) {
 			rb.compact()
 		}
 
-		if readErr != nil {
-			return started, readErr
+		if d.readErr != nil {
+			return started, d.readErr
 		}
 
 		var n int
-		n, readErr = rb.readMore(d.r)
-		if n == 0 && readErr == nil {
+		n, d.readErr = rb.readMore(d.r)
+		if n == 0 && d.readErr == nil {
 			empty++
 			if empty == maxEmptyReads {
 				return started, io.ErrNoProgress

@@ -5,7 +5,6 @@ package rapidyenc
 */
 import "C"
 import (
-	"bytes"
 	"errors"
 	"sync"
 	"unsafe"
@@ -33,18 +32,9 @@ func encodeIncremental(lineLength int, column *int, src []byte, dest []byte, isE
 		C.int(0),
 	)
 
-	out := dest[:length]
+	*column = int(col)
 
-	// The C encoder leaves the column one short when src ends on the last
-	// character of a line (https://github.com/animetosho/rapidyenc/issues/12),
-	// so derive it from the output instead.
-	if i := bytes.LastIndexByte(out, '\n'); i >= 0 {
-		*column = len(out) - i - 1
-	} else {
-		*column += len(out)
-	}
-
-	return out
+	return dest[:length]
 }
 
 // Encode yEnc encodes the src buffer without adding any =y headers

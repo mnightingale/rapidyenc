@@ -192,6 +192,13 @@ func (p *responseParser) detectFormat(line []byte) {
 		return
 	}
 
+	// Only attempt UU detection in body lines; HEAD/OVER responses carry no UU
+	// body and ARTICLE headers (e.g. a 60- or 61-byte Message-ID) must not be
+	// mistaken for uuencoded data.
+	if !p.settings.statusLineConsumed && !(p.r.Metadata.StatusCode == nntpBody || (p.r.Metadata.StatusCode == nntpArticle && p.hasEmptyLine)) {
+		return
+	}
+
 	// UUEncode detection: 60 or 61 chars, starts with 'M'
 	if (len(line) == 60 || len(line) == 61) && line[0] == 'M' {
 		p.r.Metadata.Format = FormatUU
@@ -231,11 +238,6 @@ func (p *responseParser) detectFormat(line []byte) {
 
 	// Multipart UU with a short final part
 	if len(line) <= 1 {
-		return
-	}
-
-	// For Article responses only consider after the headers
-	if !p.settings.statusLineConsumed && !(p.r.Metadata.StatusCode == nntpBody || (p.r.Metadata.StatusCode == nntpArticle && p.hasEmptyLine)) {
 		return
 	}
 
@@ -349,17 +351,8 @@ func (p *responseParser) ensureData() {
 	}
 }
 
-// makeRoom gives a full p.r.Data more capacity, up to maxBodySize. A body
-// that would outgrow that is discarded: p.r.Data is emptied and later output
-// overwrites it, so the rest of the body is still decoded to stay in step.
+// makeRoom gives a full p.r.Data more capacity, up to maxBodySize.
 func (p *responseParser) makeRoom() {
-	if cap(p.r.Data) >= maxBodySize {
-		p.oversized = true
-		p.r.Data = p.r.Data[:0]
-		p.r.Metadata.BytesProduced = 0
-		p.r.Metadata.CRC = 0
-		return
-	}
 	newData := make([]byte, len(p.r.Data), min(2*cap(p.r.Data), maxBodySize))
 	copy(newData, p.r.Data)
 	p.r.Data = newData
@@ -379,10 +372,17 @@ func (p *responseParser) rejectSink(reason string) {
 	}
 }
 
-// placeSink decides, once per response, where in the sink the body goes and how
-// far it may run, from the headers seen before the body starts.
+// placeSink decides where in the sink the body goes and how far it may run, from
+// the headers seen before the body starts. A =ybegin without part= places the body
+// at the start of the sink; if a =ypart follows before any body bytes, the second
+// call moves the body to that range. Later calls are for a second body, which is
+// rejected.
 func (p *responseParser) placeSink() {
-	if !p.hasSink() || p.sinkPlaced {
+	if !p.hasSink() {
+		return
+	}
+	if p.sinkPlaced && (p.hasEnd || p.r.Metadata.BytesProduced > 0) {
+		p.rejectSink("a second body in one response")
 		return
 	}
 	p.sinkPlaced = true
@@ -422,15 +422,19 @@ func (p *responseParser) writeSink(decoded []byte) {
 
 	// Bytes past a part's declared end are dropped and reported by the size check;
 	// running past the end of the sink fails the write
-	pos := p.sinkBase + p.r.Metadata.BytesProduced
 	pastEnd := false
-	if p.sinkLimit >= 0 && pos+int64(len(decoded)) > p.sinkLimit {
-		decoded = decoded[:max(0, p.sinkLimit-pos)]
-		pastEnd = p.sinkLimit == p.r.sinkEnd
+	if p.sinkLimit >= 0 {
+		maxBytes := p.sinkLimit - p.sinkBase
+		allowed := max(0, maxBytes-p.r.Metadata.BytesProduced)
+		if int64(len(decoded)) > allowed {
+			decoded = decoded[:allowed]
+			pastEnd = p.sinkLimit == p.r.sinkEnd
+		}
 	}
 
 	var err error
 	if len(decoded) > 0 {
+		pos := p.sinkBase + p.r.Metadata.BytesProduced
 		_, err = p.r.sink.WriteAt(decoded, pos)
 	}
 	if err != nil {
@@ -452,6 +456,13 @@ func (p *responseParser) keep(decoded []byte) {
 	if p.hasSink() {
 		p.writeSink(decoded)
 	} else {
+		if len(p.r.Data)+len(decoded) > maxBodySize {
+			p.oversized = true
+			p.r.Data = p.r.Data[:0]
+			p.r.Metadata.BytesProduced = 0
+			p.r.Metadata.CRC = 0
+			return
+		}
 		p.r.Data = p.r.Data[:len(p.r.Data)+len(decoded)]
 	}
 	p.r.Metadata.CRC = crcUpdate(p.r.Metadata.CRC, decoded)
@@ -479,13 +490,13 @@ func (p *responseParser) decodeYenc(buf []byte) (consumed int, err error) {
 	for consumed < len(buf) && end == endNone {
 		src := buf[consumed:]
 		var out []byte
-		if p.hasSink() {
+		if p.hasSink() || p.oversized || len(p.r.Data) >= maxBodySize {
 			out = p.settings.decodeScratch(len(src))
 		} else {
 			if len(p.r.Data) == cap(p.r.Data) {
 				p.makeRoom()
 			}
-			out = p.r.Data[len(p.r.Data):cap(p.r.Data)]
+			out = p.r.Data[len(p.r.Data):min(cap(p.r.Data), maxBodySize)]
 		}
 
 		var n int
@@ -628,7 +639,8 @@ func (p *responseParser) processYencHeader(line []byte) {
 		}
 		p.hasBegin = true
 		line = line[len("=ybegin"):]
-		p.r.Metadata.FileSize, _ = extractInt(line, []byte(" size="))
+		// name= is the last key, so text that looks like a key inside it isn't one
+		attrs, _, _ := bytes.Cut(line, []byte(" name="))
 		if name, err := extractBytes(line, []byte(" name=")); err == nil {
 			// Parts of one file arrive in sequence, so the name rarely changes.
 			if string(name) != p.fileName {
@@ -636,12 +648,13 @@ func (p *responseParser) processYencHeader(line []byte) {
 			}
 			p.r.Metadata.FileName = p.fileName
 		}
-		if p.r.Metadata.PartNumber, err = extractInt(line, []byte(" part=")); err != nil {
+		p.r.Metadata.FileSize, _ = extractInt(attrs, []byte(" size="))
+		if p.r.Metadata.PartNumber, err = extractInt(attrs, []byte(" part=")); err != nil {
 			// Not multi-part, so body starts immediately after =ybegin
 			p.startYencBody()
 			p.r.Metadata.PartSize = p.r.Metadata.FileSize
 		}
-		p.r.Metadata.TotalParts, _ = extractInt(line, []byte(" total="))
+		p.r.Metadata.TotalParts, _ = extractInt(attrs, []byte(" total="))
 		if p.body {
 			p.placeSink()
 		}
