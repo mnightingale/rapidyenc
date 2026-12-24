@@ -27,3 +27,15 @@ func TestDecodeKernelIsExpected(t *testing.T) {
 func TestEncodeKernel(t *testing.T) {
 	assert.NotEqual(t, EncodeKernel(), "unknown")
 }
+
+// TestEncodeKernelIsExpected fails, when RAPIDYENC_WANT_ENCODE_KERNEL is set,
+// unless the selected encode kernel matches it. CI sets it in the emulated-CPU
+// job so the encoder tests can't pass quietly on a fallback kernel.
+func TestEncodeKernelIsExpected(t *testing.T) {
+	got := EncodeKernel()
+	want := os.Getenv("RAPIDYENC_WANT_ENCODE_KERNEL")
+	if want == "" {
+		t.Skip("RAPIDYENC_WANT_ENCODE_KERNEL not set")
+	}
+	assert.Equal(t, want, got)
+}
