@@ -597,12 +597,9 @@ func (p *responseParser) processYencHeader(line []byte) {
 		}
 		p.hasBegin = true
 		line = line[len("=ybegin"):]
-		attrs := line
-		if before, name, found := bytes.Cut(line, []byte(" name=")); found {
-			attrs = before
-			if end := bytes.IndexAny(name, "\x00\r\n"); end != -1 {
-				name = name[:end]
-			}
+		// name= is the last key, so text that looks like a key inside it isn't one
+		attrs, _, _ := bytes.Cut(line, []byte(" name="))
+		if name, err := extractBytes(line, []byte(" name=")); err == nil {
 			// Parts of one file arrive in sequence, so the name rarely changes.
 			if string(name) != p.fileName {
 				p.fileName = string(name)
