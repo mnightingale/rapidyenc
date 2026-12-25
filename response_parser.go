@@ -150,6 +150,9 @@ func (p *responseParser) decode(buf []byte) (read int, err error) {
 				continue
 			}
 			p.detectFormat(line)
+			if p.r.Metadata.Format == FormatUU {
+				p.dest.place(bodyRange{noOffset: true})
+			}
 		}
 
 		switch p.r.Metadata.Format {
@@ -438,13 +441,11 @@ func (p *responseParser) decodeUU(line []byte) error {
 			p.r.Metadata.BadData = true
 		}
 
-		if !p.dest.oversized && len(p.dest.data)+len(decoded) > maxBodySize {
-			p.dest.discard()
-		}
-		if len(decoded) > 0 && !p.dest.oversized {
-			p.dest.data = append(p.dest.data, decoded...)
-			p.dest.produced += int64(len(decoded))
-			p.dest.crc = crcUpdate(p.dest.crc, decoded)
+		for len(decoded) > 0 {
+			out := p.dest.room(len(decoded))
+			n := copy(out, decoded)
+			p.dest.keep(out[:n])
+			decoded = decoded[n:]
 		}
 	}
 

@@ -31,6 +31,7 @@ type bodyRange struct {
 	start    int64
 	end      int64  // -1 when the headers do not say
 	dataSize int64  // size to make room for in data, 0 when unknown
+	noOffset bool   // the format has no offsets, so the body always goes to data
 	invalid  string // why the headers give the body no safe place in a sink, if they don't
 }
 
@@ -49,6 +50,9 @@ func (b *bodyDestination) useSink(sink io.WriterAt, end int64) {
 // is written to a sink.
 func (b *bodyDestination) place(r bodyRange) {
 	b.placed = r
+	if r.noOffset {
+		b.sink = nil
+	}
 	if b.sink == nil {
 		return
 	}
@@ -84,11 +88,9 @@ func (b *bodyDestination) endBody() {
 	b.ended = b.hasRange
 }
 
-// room returns where to decode the next n bytes of input to. It has room for at
-// least one byte, but may have room for fewer than n.
-//
-// Once data holds maxBodySize bytes, or the body was discarded, that is scratch,
-// as it is for a sink.
+// room returns where to decode up to n more bytes to. It has room for at least
+// one, but may have room for fewer than n. That is the end of data, or scratch for
+// a sink, once data holds maxBodySize bytes, or once the body was discarded.
 func (b *bodyDestination) room(n int) []byte {
 	if b.sink != nil || b.oversized || len(b.data) >= maxBodySize {
 		return b.settings.decodeScratch(n)
@@ -167,7 +169,7 @@ func (b *bodyDestination) ensureData() {
 	size := int(min(b.placed.dataSize, maxBodySize)) + 64 // small margin to see the end of yEnc data
 	size = min(max(size, yencMinBufferSize), maxBodySize)
 
-	if b.settings.dataFunc != nil {
+	if b.settings.dataFunc != nil && !b.placed.noOffset {
 		b.data = b.settings.dataFunc()[:0]
 	}
 	if cap(b.data) < size {
