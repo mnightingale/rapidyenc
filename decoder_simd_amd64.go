@@ -26,7 +26,7 @@ func archDecodeKernels() []*kernel[blockDecoder] {
 				buildCompactLUT()
 				initAVX2()
 			},
-			blocks: decodeSIMDAVX2[isaAVX2],
+			blocks: withCommonLoop(decodeAVX2Common, decodeSIMDAVX2[isaAVX2], 4),
 		},
 	}
 }
@@ -465,6 +465,82 @@ func decodeSIMDAVX2[L isa](dest, src []byte, escFirst uint64, nextMask uint16) (
 	}
 	archsimd.ClearAVXUpperBits()
 	return consumed, produced, escFirst, nextMask
+}
+
+// decodeAVX2Common is the commonDecoder for AVX2.
+func decodeAVX2Common(dest, src []byte, escFirst uint64) (consumed, produced int, esc uint64, stopped bool) {
+	n := len(src)
+	if n < 64+commonReadAhead {
+		return 0, 0, escFirst, false
+	}
+	if len(dest) < n {
+		panic("slice y is shorter than slice x")
+	}
+
+	eq, lut, dot := broadcastEQ, specialLut, broadcastDOT.AsUint8x32()
+	neg42, c64 := broadcastNeg42, archsimd.BroadcastInt8x32(64)
+
+	// the '=' matches of the vector before A
+	var prevEq archsimd.Int8x32
+	if escFirst > 0 {
+		prevEq = broadcastFF.AsInt8x32()
+	}
+
+	srcP := unsafe.Pointer(&src[0])
+	destP := unsafe.Pointer(&dest[0])
+	for ; consumed+64+commonReadAhead <= n; consumed += 64 {
+		s := unsafe.Add(srcP, consumed)
+		d := unsafe.Add(destP, produced)
+		oDataA := archsimd.LoadUint8x32Array((*[32]uint8)(s)).AsInt8x32()
+		oDataB := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(s, 32))).AsInt8x32()
+
+		cmpA := oDataA.Equal(lut.PermuteOrZeroGrouped(oDataA.AsUint8x32().Min(dot).AsInt8x32()))
+		cmpB := oDataB.Equal(lut.PermuteOrZeroGrouped(oDataB.AsUint8x32().Min(dot).AsInt8x32()))
+		mask := uint64(cmpB.ToBits())<<32 | uint64(cmpA.ToBits())
+
+		if mask == 0 && escFirst == 0 {
+			oDataA.Add(neg42).AsUint8x32().StoreArray((*[32]uint8)(d))
+			oDataB.Add(neg42).AsUint8x32().StoreArray((*[32]uint8)(unsafe.Add(d, 32)))
+			produced += 64
+			continue
+		}
+
+		cmpEqA := oDataA.Equal(eq)
+		cmpEqB := oDataB.Equal(eq)
+		maskEq := uint64(cmpEqB.ToBits())<<32 | uint64(cmpEqA.ToBits())
+
+		if hasLineEvent(s, mask^maskEq) || mask&(maskEq<<1|escFirst) != 0 {
+			stopped = true
+			break
+		}
+		escFirst = maskEq >> 63
+
+		// add -42, or -42-64 (-42 with bit 6 cleared) after an '='
+		eqA := cmpEqA.ToInt8x32()
+		escA := eqA.AsUint8x32().ConcatShiftBytesRightGrouped(eqA.ConcatPermute128Scalars(3, 0, prevEq).AsUint8x32(), 15).AsInt8x32()
+		escB := eq.Equal(archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(s, 31))).AsInt8x32()).ToInt8x32()
+		dataA := oDataA.Add(neg42.Xor(escA.And(c64)))
+		dataB := oDataB.Add(neg42.Xor(escB.And(c64)))
+		prevEq = cmpEqB.ToInt8x32()
+
+		n16, n32, n48, n64 := dropCounts(mask)
+		dataA = dataA.PermuteOrZeroGrouped(new(archsimd.Uint8x32).
+			SetLo(archsimd.LoadUint8x16Array(&compactLUT[mask&0x7fff])).
+			SetHi(archsimd.LoadUint8x16Array(&compactLUT[(mask>>16)&0x7fff])).
+			AsInt8x32())
+		dataB = dataB.PermuteOrZeroGrouped(new(archsimd.Uint8x32).
+			SetLo(archsimd.LoadUint8x16Array(&compactLUT[(mask>>32)&0x7fff])).
+			SetHi(archsimd.LoadUint8x16Array(&compactLUT[(mask>>48)&0x7fff])).
+			AsInt8x32())
+		// each store overwrites the unused end of the one before
+		dataA.AsUint8x32().StoreArray((*[32]uint8)(d))
+		dataA.GetHi().AsUint8x16().StoreArray((*[16]uint8)(unsafe.Add(d, 16-n16)))
+		dataB.AsUint8x32().StoreArray((*[32]uint8)(unsafe.Add(d, 32-n32)))
+		dataB.GetHi().AsUint8x16().StoreArray((*[16]uint8)(unsafe.Add(d, 48-n48)))
+		produced += 64 - n64
+	}
+	archsimd.ClearAVXUpperBits()
+	return consumed, produced, escFirst, stopped
 }
 
 // resolve invalid sequences of = to deal with cases like '===='
