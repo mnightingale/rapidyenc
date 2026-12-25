@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"sync"
 )
@@ -49,7 +50,8 @@ func NewEncoder(w io.Writer, m Meta, opts ...EncoderOption) (e *Encoder, err err
 	return
 }
 
-// WithLineLength configures the encoded line length
+// WithLineLength configures the encoded line length, 128 by default. NewEncoder
+// returns an error unless it is between 1 and [math.MaxInt32].
 func WithLineLength(lineLength int) EncoderOption {
 	return func(e *Encoder) {
 		e.lineLength = lineLength
@@ -67,6 +69,9 @@ func WithRaw() EncoderOption {
 // result of its original state from [NewEncoder], but writing to w instead.
 // This permits reusing a [Encoder] rather than allocating a new one.
 func (e *Encoder) Reset(w io.Writer, meta Meta) error {
+	if e.lineLength < 1 || e.lineLength > math.MaxInt32 {
+		return errLineLength
+	}
 	if !e.raw {
 		if err := meta.validate(); err != nil {
 			return err
@@ -87,7 +92,10 @@ func (e *Encoder) Reset(w io.Writer, meta Meta) error {
 	return nil
 }
 
-var errWriterNil = errors.New("writer is nil")
+var (
+	errWriterNil  = errors.New("writer is nil")
+	errLineLength = errors.New("line length is not between 1 and 2147483647")
+)
 
 // Write writes a yEnc encoded form of p to the underlying [io.Writer]. The
 // encoded bytes are not necessarily flushed until the [Encoder] is closed.
