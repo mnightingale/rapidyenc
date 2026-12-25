@@ -323,11 +323,14 @@ func decodeSIMDAVX2[L isa](dest, src []byte, escFirst uint64, nextMask uint16) (
 					if avx3 { // useAVX3MaskCmp
 						minMask = broadcastDOT.Masked(archsimd.Mask8x32FromBits(^(match2NlDotB.ToBits() >> 30)))
 					} else {
-						var zeroU8x16 archsimd.Uint8x16
-						hiLane := match2NlDotB.ToInt8x32().GetHi().AsUint8x16()
-						shifted := zeroU8x16.ConcatShiftBytesRight(hiLane, 14)
-						nlDotVec := new(archsimd.Uint8x32).SetLo(shifted)
-						minMask = broadcastDOT.AsUint8x32().SubSaturated(nlDotVec).AsInt8x32()
+						switch match2NlDotB.ToBits() >> 30 {
+						case 1:
+							minMask = minMask1
+						case 2:
+							minMask = minMask2
+						default:
+							minMask = broadcastDOT
+						}
 					}
 				} else if searchEnd {
 					partialEndFound := false
