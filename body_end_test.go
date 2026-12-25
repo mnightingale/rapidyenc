@@ -201,6 +201,9 @@ func TestSecondBodyChecks(t *testing.T) {
 		{"empty part then single", emptyPart + single, nil, "a"},
 		{"empty part then single without size", emptyPart + noSize, nil, "a"},
 		{"single then empty with crc", single + emptyCRC, nil, "a"},
+		{"part then empty single", begin1 + part1 + data1 + emptyBody, nil, "a"},
+		{"part then empty part", begin1 + part1 + data1 + emptyPart, nil, "a"},
+		{"single then empty part", single + emptyPart, nil, "a"},
 		{"repeated =ypart", begin1 + part1 + part1 + data1, nil, "a"},
 		{"repeated =ybegin", begin1 + begin1 + part1 + data1, nil, "a"},
 
@@ -211,11 +214,9 @@ func TestSecondBodyChecks(t *testing.T) {
 		{"two bodies without size", noSize + noSize, ErrDataCorruption, "aa"},
 		{"=ypart without a range", "=ybegin part=1 line=128 size=3 name=f\r\n=ypart begin=1 end=3\r\n\x8b\x8b\x8b\r\n=yend size=3\r\n" +
 			"=ypart \r\n\x8b\x8b\x8b\r\n=yend size=3\r\n", ErrDataCorruption, "aaaaaa"},
-		{"part then empty single", "=ybegin part=2 line=128 size=2 name=f\r\n=ypart begin=2 end=2\r\n\x8b\r\n=yend size=1\r\n" + emptyBody, ErrDataCorruption, "a"},
-		{"part then empty part elsewhere", "=ybegin part=2 line=128 size=2 name=f\r\n=ypart begin=2 end=2\r\n\x8b\r\n=yend size=1\r\n" +
-			"=ybegin line=128 size=0 name=f\r\n=ypart begin=1 end=0\r\n=yend size=0\r\n", ErrDataCorruption, "a"},
 		{"single then missing data", single + "=ybegin line=128 size=1 name=f\r\n=yend size=1\r\n", ErrDataCorruption, "a"},
 		{"empty then =ypart without =ybegin", emptyBody + "=ypart begin=1 end=1\r\n" + data1, ErrDataCorruption, "a"},
+		{"part then missing data", begin1 + part1 + data1 + "=ybegin part=2 total=2 line=128 size=2 name=f\r\n=ypart begin=2 end=2\r\n=yend size=1 part=2\r\n", ErrDataCorruption, "a"},
 		{"missing data then single", "=ybegin line=128 size=5 name=f\r\n=yend size=5\r\n" + single, ErrDataCorruption, "a"},
 
 		{"bad crc then empty", "=ybegin line=128 size=1 name=f\r\n\x8b\r\n=yend size=1 crc32=deadbeef\r\n" + emptyBody, ErrCrcMismatch, "a"},
@@ -268,6 +269,7 @@ func TestMetadataDescribesPartWithData(t *testing.T) {
 		{"part", part1 + ".\r\n", one},
 		{"two parts", part1 + part2 + ".\r\n", one},
 		{"part, empty", part1 + empty + ".\r\n", one},
+		{"part, empty part", part1 + "=ybegin line=128 size=0 name=empty\r\n=ypart begin=1 end=0\r\n=yend size=0\r\n.\r\n", one},
 		{"empty, part", empty + part2 + ".\r\n", two},
 		{"empty, part, empty", empty + part2 + empty + ".\r\n", two},
 		{"single, empty", single + empty + ".\r\n", alone},

@@ -74,7 +74,7 @@ func (p *responseParser) metaError() error {
 // checkPart checks the current yEnc part, given the ones before it.
 func (p *responseParser) checkPart() error {
 	size := p.dest.produced - p.partStart
-	if p.partStart > 0 && (size > 0 || p.part.hasRange || p.dataPart.hasRange) {
+	if p.partStart > 0 && size > 0 {
 		return fmt.Errorf("[rapidyenc] a second body in one response: %w", ErrDataCorruption)
 	}
 	// Only one part can have data here, so its CRC is that of the response
