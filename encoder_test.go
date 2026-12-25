@@ -5,8 +5,10 @@ import (
 	"crypto/rand"
 	"hash/crc32"
 	"io"
+	"math"
 	randv2 "math/rand/v2"
 	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -127,6 +129,57 @@ func TestEncoderResetRestoresLinePosition(t *testing.T) {
 	require.NoError(t, freshEnc.Close())
 
 	require.Equal(t, fresh.Bytes(), reused.Bytes())
+}
+
+func TestEncoderRejectsLineLength(t *testing.T) {
+	lengths := []int{math.MinInt, -128, -1, 0}
+	if strconv.IntSize == 64 {
+		tooLong := int64(math.MaxInt32) + 1
+		lengths = append(lengths, int(tooLong), int(2*tooLong), math.MaxInt)
+	}
+	meta := Meta{FileName: "f", FileSize: 1, PartSize: 1, PartNumber: 1, TotalParts: 1}
+
+	for _, lineLength := range lengths {
+		for _, opts := range [][]EncoderOption{
+			{WithLineLength(lineLength)},
+			{WithLineLength(lineLength), WithRaw()},
+		} {
+			enc, err := NewEncoder(io.Discard, meta, opts...)
+			require.ErrorIs(t, err, errLineLength, "lineLength=%d", lineLength)
+			require.Nil(t, enc)
+		}
+	}
+}
+
+func TestEncoderLineLengthLimits(t *testing.T) {
+	payload := bytes.Repeat([]byte{214, 214 + '\r', 'a', '=' - 42, 214 + ' ', '.' - 42}, 100)
+	meta := Meta{
+		FileName: "f", FileSize: int64(len(payload)), PartSize: int64(len(payload)),
+		PartNumber: 1, TotalParts: 1,
+	}
+
+	for _, lineLength := range []int{1, 2, math.MaxInt32} {
+		var encoded bytes.Buffer
+		enc, err := NewEncoder(&encoded, meta, WithLineLength(lineLength))
+		require.NoError(t, err)
+		_, err = enc.Write(payload)
+		require.NoError(t, err)
+		require.NoError(t, enc.Close())
+		require.Contains(t, encoded.String(), " line="+strconv.Itoa(lineLength)+" ")
+		encoded.WriteString(".\r\n")
+
+		response, err := NewDecoder(&encoded, WithStatusLineAlreadyRead()).Next()
+		require.NoError(t, err)
+		require.Equal(t, payload, response.Data, "lineLength=%d", lineLength)
+	}
+}
+
+func TestZeroEncoderReset(t *testing.T) {
+	var enc Encoder
+	meta := Meta{FileName: "f", FileSize: 1, PartSize: 1, PartNumber: 1, TotalParts: 1}
+	require.ErrorIs(t, enc.Reset(io.Discard, meta), errLineLength)
+	_, err := enc.Write([]byte("a"))
+	require.ErrorIs(t, err, errWriterNil)
 }
 
 func TestEncoderReadFromMatchesWrite(t *testing.T) {
