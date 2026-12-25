@@ -80,31 +80,26 @@ func TestExpectedSizeClamped(t *testing.T) {
 func TestYencHeaderParsingAllocations(t *testing.T) {
 	begin := []byte("=ybegin line=128 size=-1 name=unknown.bin")
 	end := []byte("=yend size=100 crc32=deadbeef")
-	var response Response
-	var settings decodeSettings
-	var p responseParser
 	allocs := testing.AllocsPerRun(1000, func() {
-		p.reset(&response, &settings)
-		p.processYencHeader(begin)
-		p.processYencHeader(end)
+		var part yencPart
+		part.read(begin, "unknown.bin")
+		part.read(end, "unknown.bin")
 	})
 	require.Zero(t, allocs)
 }
 
 func TestYencHeaderFileNameChanges(t *testing.T) {
-	var settings decodeSettings
-	var p responseParser
+	var last string
 	for _, name := range []string{"a.bin", "a.bin", "b.bin", "", "a.bin"} {
-		var response Response
-		p.reset(&response, &settings)
-		p.processYencHeader([]byte("=ybegin line=128 size=1 name=" + name))
-		require.Equal(t, name, response.Metadata.FileName)
+		var part yencPart
+		part.read([]byte("=ybegin line=128 size=1 name="+name), last)
+		require.Equal(t, name, part.FileName)
+		last = part.FileName
 	}
 
-	var response Response
-	p.reset(&response, &settings)
-	p.processYencHeader([]byte("=ybegin line=128 size=1"))
-	require.Empty(t, response.Metadata.FileName)
+	var part yencPart
+	part.read([]byte("=ybegin line=128 size=1"), last)
+	require.Empty(t, part.FileName)
 }
 
 // =ybegin ends with name=<filename>, so attribute-like text inside the filename

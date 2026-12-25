@@ -260,7 +260,7 @@ func (d *Decoder) Next() (*Response, error) {
 	response := &Response{}
 	started, err := d.readResponse(response)
 	finished := d.parser.eof
-	d.parser.dest.fill(response)
+	d.parser.fill()
 	d.parser.reset(nil, nil)
 
 	if finished {
