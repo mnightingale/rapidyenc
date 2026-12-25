@@ -14,9 +14,10 @@ type responseParser struct {
 	r            *Response
 	settings     *decodeSettings
 	dest         bodyDestination
-	part         yencPart
-	bodyStart    int64 // dest.produced when the current yEnc body started
-	bodyErr      error // what was wrong with an earlier yEnc body
+	part         yencPart // the yEnc part being read
+	partStart    int64    // dest.produced when part started
+	partErr      error    // what was wrong with an earlier part
+	dataPart     yencPart // the first part with data, if partStart is above 0
 	yenc         bodyDecoder
 	eof          bool
 	body         bool
@@ -44,11 +45,16 @@ func (p *responseParser) feed(buf []byte) (consumed int, done bool, err error) {
 	return n, false, nil
 }
 
-// fill puts the decoded body and what its headers and trailer say into the response.
+// fill puts the decoded body into the response, with what the headers and trailer
+// of its part say.
 func (p *responseParser) fill() {
 	p.dest.fill(p.r)
 	if p.r.Metadata.Format == FormatYenc {
-		p.part.describe(&p.r.Metadata)
+		part := &p.part
+		if p.partStart > 0 {
+			part = &p.dataPart
+		}
+		part.describe(&p.r.Metadata)
 	}
 }
 
@@ -57,22 +63,21 @@ func (p *responseParser) metaError() error {
 		return fmt.Errorf("[rapidyenc] body larger than %d bytes discarded: %w", maxBodySize, ErrBodyTooLarge)
 	}
 	if p.r.Metadata.Format == FormatYenc {
-		if p.bodyErr != nil {
-			return p.bodyErr
+		if p.partErr != nil {
+			return p.partErr
 		}
-		return p.checkBody()
+		return p.checkPart()
 	}
 	return nil
 }
 
-// checkBody checks the current yEnc body.
-func (p *responseParser) checkBody() error {
-	size := p.dest.produced - p.bodyStart
-	if p.part.hasEnd && p.bodyStart > 0 && (size > 0 || p.part.hasRange) {
-		// Data may hold only one body, and Offset and PartSize have to stay its own
+// checkPart checks the current yEnc part, given the ones before it.
+func (p *responseParser) checkPart() error {
+	size := p.dest.produced - p.partStart
+	if p.partStart > 0 && (size > 0 || p.part.hasRange || p.dataPart.hasRange) {
 		return fmt.Errorf("[rapidyenc] a second body in one response: %w", ErrDataCorruption)
 	}
-	// Only one body can have data here, so its CRC is that of the response
+	// Only one part can have data here, so its CRC is that of the response
 	var crc uint32
 	if size > 0 {
 		crc = p.dest.crc
@@ -80,27 +85,23 @@ func (p *responseParser) checkBody() error {
 	return p.part.check(size, crc)
 }
 
-// finishBody is called before a =ybegin or =ypart line is read. A body that had
-// data or a =yend ends there: it is checked while its metadata is still there,
-// and the trailer state is reset for the next one. Without either, the line adds
-// to the headers of the same body, like a =ypart after its =ybegin.
-func (p *responseParser) finishBody() {
-	if !p.part.hasEnd && p.dest.produced == p.bodyStart {
+// nextPart is called before a =ybegin or =ypart line is read. The line starts a
+// new part if the current one has data or a =yend. Without either, it adds to the
+// headers of the current part, like a =ypart after its =ybegin.
+func (p *responseParser) nextPart() {
+	size := p.dest.produced - p.partStart
+	if !p.part.hasEnd && size == 0 {
 		return
 	}
-	if p.bodyErr == nil {
-		p.bodyErr = p.checkBody()
+	if p.partErr == nil {
+		p.partErr = p.checkPart()
 	}
+	if p.partStart == 0 && size > 0 {
+		p.dataPart = p.part
+	}
+	p.part = yencPart{}
+	p.partStart = p.dest.produced
 	p.dest.endBody()
-	p.bodyStart = p.dest.produced
-	p.part.hasEnd = false
-	p.part.hasCRC = false
-	if p.bodyStart == 0 {
-		// An empty body leaves nothing behind. Once there is data, where it
-		// goes stays as it is.
-		p.part.hasRange = false
-		p.part.Offset, p.part.PartSize = 0, 0
-	}
 }
 
 func (p *responseParser) decode(buf []byte) (read int, err error) {
@@ -457,17 +458,17 @@ func (p *responseParser) startYencBody() {
 // processYencLine reads a line outside a yEnc body, which is a header or trailer
 // line of a part or has no meaning.
 func (p *responseParser) processYencLine(line []byte) {
-	if bytes.HasPrefix(line, []byte("=ybegin ")) || bytes.HasPrefix(line, []byte("=ypart ")) {
-		p.finishBody()
+	header := bytes.HasPrefix(line, []byte("=ybegin ")) || bytes.HasPrefix(line, []byte("=ypart "))
+	if header {
+		p.nextPart()
 	}
-	bodyFollows := p.part.read(line, p.fileName)
-	if p.part.FileName != "" {
-		p.fileName = p.part.FileName
-	}
-	if bodyFollows {
+	if p.part.read(line, p.fileName) {
 		p.startYencBody()
 	}
-	if bodyFollows || p.part.invalid != "" {
+	if header {
 		p.dest.place(p.part.fileRange())
+		if p.part.FileName != "" {
+			p.fileName = p.part.FileName
+		}
 	}
 }

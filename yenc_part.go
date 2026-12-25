@@ -118,7 +118,7 @@ func (p *yencPart) fileRange() bodyRange {
 // trailer.
 func (p *yencPart) check(size int64, crc uint32) error {
 	if !p.hasBegin {
-		return fmt.Errorf("[rapidyenc] end of article without finding \"=ybegin\" header: %w", ErrDataMissing)
+		return fmt.Errorf("[rapidyenc] yEnc part without a \"=ybegin\" header: %w", ErrDataCorruption)
 	}
 	if !p.hasEnd {
 		return fmt.Errorf("[rapidyenc] yEnc body without a \"=yend\" trailer: %w", ErrDataCorruption)
