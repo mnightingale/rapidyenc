@@ -177,7 +177,7 @@ func (b *bodyDestination) ensureData() {
 	size := int(min(b.placed.dataSize, maxBodySize)) + 64 // small margin to see the end of yEnc data
 	size = min(max(size, yencMinBufferSize), maxBodySize)
 
-	if b.settings.dataFunc != nil && !b.placed.noOffset {
+	if b.settings.dataFunc != nil {
 		b.data = b.settings.dataFunc()[:0]
 	}
 	if cap(b.data) < size {

@@ -363,6 +363,10 @@ func (p *responseParser) decodeYenc(buf []byte) (consumed int, err error) {
 	return consumed, nil
 }
 
+// maxUULineSize is the largest size a uuencoded line's length byte can declare,
+// as read by decodeUUCharWorkaround.
+const maxUULineSize = (63*4 + 5) / 3
+
 func (p *responseParser) decodeUU(line []byte) error {
 	// Detect 'begin' line and extract filename
 	if !p.body {
@@ -416,7 +420,8 @@ func (p *responseParser) decodeUU(line []byte) error {
 		}
 
 		line = line[1:] // skip length byte
-		decoded := make([]byte, 0, effLen)
+		var buf [maxUULineSize]byte
+		decoded := buf[:0]
 
 		// Each group of 4 characters encodes 3 bytes; a final group of 2 or 3
 		// characters, without padding, encodes 1 or 2.

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 
@@ -111,4 +112,50 @@ func TestDecodeSinglePartIgnoresBeginSize(t *testing.T) {
 	response, err = NewDecoder(stream, WithStatusLineAlreadyRead()).Next()
 	require.NoError(t, err)
 	require.Equal(t, raw, response.Data)
+}
+
+func uuArticle(raw []byte) string {
+	var b strings.Builder
+	b.WriteString("begin 644 test.bin\r\n")
+	for i := 0; i < len(raw); i += 45 {
+		b.WriteString(uuLine(raw[i:min(i+45, len(raw))]) + "\r\n")
+	}
+	b.WriteString("`\r\nend\r\n.\r\n")
+	return b.String()
+}
+
+func TestDecodeUUWithDataFunc(t *testing.T) {
+	raw := bytes.Repeat([]byte("abcdefghi"), 1000)
+	for _, poolCap := range []int{0, 512, len(raw), 1 << 20} {
+		calls := 0
+		buf := make([]byte, 0, poolCap)
+		dec := NewDecoder(strings.NewReader(uuArticle(raw)), WithStatusLineAlreadyRead(), WithDataFunc(func() []byte {
+			calls++
+			return buf
+		}))
+		response, err := dec.Next()
+		require.NoError(t, err)
+		require.Equal(t, FormatUU, response.Metadata.Format)
+		require.Equal(t, raw, response.Data)
+		require.Equal(t, 1, calls, "poolCap=%d", poolCap)
+		if poolCap >= len(raw) {
+			require.Same(t, &buf[:1][0], &response.Data[0], "poolCap=%d", poolCap)
+		}
+	}
+}
+
+func TestDecodeUUAllocationsIndependentOfLength(t *testing.T) {
+	buf := make([]byte, 0, 1<<20)
+	allocs := func(lines int) float64 {
+		article := strings.NewReader(uuArticle(bytes.Repeat([]byte("abcdefghi"), 5*lines)))
+		dec := NewDecoder(article, WithStatusLineAlreadyRead(), WithDataFunc(func() []byte { return buf }))
+		return testing.AllocsPerRun(20, func() {
+			_, err := article.Seek(0, io.SeekStart)
+			require.NoError(t, err)
+			response, err := dec.Next()
+			require.NoError(t, err)
+			require.Len(t, response.Data, 45*lines)
+		})
+	}
+	require.Equal(t, allocs(10), allocs(1000))
 }
