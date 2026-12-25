@@ -201,6 +201,9 @@ func TestSecondBodyChecks(t *testing.T) {
 		{"empty part then single", emptyPart + single, nil, "a"},
 		{"empty part then single without size", emptyPart + noSize, nil, "a"},
 		{"single then empty with crc", single + emptyCRC, nil, "a"},
+		{"part then empty single", begin1 + part1 + data1 + emptyBody, nil, "a"},
+		{"part then empty part", begin1 + part1 + data1 + emptyPart, nil, "a"},
+		{"single then empty part", single + emptyPart, nil, "a"},
 		{"repeated =ypart", begin1 + part1 + part1 + data1, nil, "a"},
 		{"repeated =ybegin", begin1 + begin1 + part1 + data1, nil, "a"},
 
@@ -211,10 +214,9 @@ func TestSecondBodyChecks(t *testing.T) {
 		{"two bodies without size", noSize + noSize, ErrDataCorruption, "aa"},
 		{"=ypart without a range", "=ybegin part=1 line=128 size=3 name=f\r\n=ypart begin=1 end=3\r\n\x8b\x8b\x8b\r\n=yend size=3\r\n" +
 			"=ypart \r\n\x8b\x8b\x8b\r\n=yend size=3\r\n", ErrDataCorruption, "aaaaaa"},
-		{"part then empty single", "=ybegin part=2 line=128 size=2 name=f\r\n=ypart begin=2 end=2\r\n\x8b\r\n=yend size=1\r\n" + emptyBody, ErrDataCorruption, "a"},
-		{"part then empty part elsewhere", "=ybegin part=2 line=128 size=2 name=f\r\n=ypart begin=2 end=2\r\n\x8b\r\n=yend size=1\r\n" +
-			"=ybegin line=128 size=0 name=f\r\n=ypart begin=1 end=0\r\n=yend size=0\r\n", ErrDataCorruption, "a"},
 		{"single then missing data", single + "=ybegin line=128 size=1 name=f\r\n=yend size=1\r\n", ErrDataCorruption, "a"},
+		{"empty then =ypart without =ybegin", emptyBody + "=ypart begin=1 end=1\r\n" + data1, ErrDataCorruption, "a"},
+		{"part then missing data", begin1 + part1 + data1 + "=ybegin part=2 total=2 line=128 size=2 name=f\r\n=ypart begin=2 end=2\r\n=yend size=1 part=2\r\n", ErrDataCorruption, "a"},
 		{"missing data then single", "=ybegin line=128 size=5 name=f\r\n=yend size=5\r\n" + single, ErrDataCorruption, "a"},
 
 		{"bad crc then empty", "=ybegin line=128 size=1 name=f\r\n\x8b\r\n=yend size=1 crc32=deadbeef\r\n" + emptyBody, ErrCrcMismatch, "a"},
@@ -238,6 +240,57 @@ func TestSecondBodyChecks(t *testing.T) {
 					require.Zero(t, resp.Metadata.Offset, name)
 				}
 				requireFollowUp(t, dec, name)
+			}
+		})
+	}
+}
+
+// Metadata describes the part that Data starts with, or the last part if none has
+// data, and nothing from another part.
+func TestMetadataDescribesPartWithData(t *testing.T) {
+	const (
+		begin1 = "=ybegin part=1 total=2 line=128 size=9 name=one\r\n=ypart begin=3 end=3\r\n\x8b\r\n"
+		part1  = begin1 + "=yend size=1 part=1 pcrc32=e8b7be43\r\n"
+		part2  = "=ybegin part=2 total=2 line=128 size=9 name=two\r\n=ypart begin=5 end=5\r\n\x8c\r\n=yend size=1 part=2 pcrc32=71beeff9\r\n"
+		single = "=ybegin line=128 size=1 name=single\r\n\x8b\r\n=yend size=1 crc32=e8b7be43\r\n"
+		noCRC  = "=ybegin line=128 size=1 name=single\r\n\x8b\r\n=yend size=1\r\n"
+		empty  = "=ybegin line=128 size=0 name=empty\r\n=yend size=0 crc32=00000001\r\n"
+	)
+	one := ResponseMeta{Meta: Meta{FileName: "one", FileSize: 9, PartNumber: 1, TotalParts: 2, Offset: 2, PartSize: 1}, EndSize: 1, ExpectedCRC: 0xe8b7be43}
+	two := ResponseMeta{Meta: Meta{FileName: "two", FileSize: 9, PartNumber: 2, TotalParts: 2, Offset: 4, PartSize: 1}, EndSize: 1, ExpectedCRC: 0x71beeff9}
+	alone := ResponseMeta{Meta: Meta{FileName: "single", FileSize: 1, PartSize: 1}, EndSize: 1, ExpectedCRC: 0xe8b7be43}
+	aloneNoCRC := ResponseMeta{Meta: alone.Meta, EndSize: 1}
+	oneCut := ResponseMeta{Meta: one.Meta}
+
+	cases := []struct {
+		name, wire string
+		want       ResponseMeta
+	}{
+		{"part", part1 + ".\r\n", one},
+		{"two parts", part1 + part2 + ".\r\n", one},
+		{"part, empty", part1 + empty + ".\r\n", one},
+		{"part, empty part", part1 + "=ybegin line=128 size=0 name=empty\r\n=ypart begin=1 end=0\r\n=yend size=0\r\n.\r\n", one},
+		{"empty, part", empty + part2 + ".\r\n", two},
+		{"empty, part, empty", empty + part2 + empty + ".\r\n", two},
+		{"single, empty", single + empty + ".\r\n", alone},
+		{"empty, single", empty + noCRC + ".\r\n", aloneNoCRC},
+		{"two empty", empty + strings.Replace(empty, "name=empty", "name=last", 1) + ".\r\n", ResponseMeta{Meta: Meta{FileName: "last"}, ExpectedCRC: 1}},
+		{"part, headers of a second", part1 + "=ybegin part=2 total=2 line=128 size=9 name=two\r\n.\r\n", one},
+		{"part without =yend, second part", begin1 + part2 + ".\r\n", oneCut},
+		{"part, second part cut short", part1 + strings.TrimSuffix(part2, "=yend size=1 part=2 pcrc32=71beeff9\r\n"), one},
+		{"part cut short", begin1, oneCut},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wire := "222 0 <s@x>\r\n" + tc.wire
+			for name, r := range map[string]io.Reader{
+				"whole":    strings.NewReader(wire),
+				"one byte": iotest.OneByteReader(strings.NewReader(wire)),
+			} {
+				resp, _ := NewDecoder(r).Next()
+				require.NotNil(t, resp, name)
+				got := ResponseMeta{Meta: resp.Metadata.Meta, EndSize: resp.Metadata.EndSize, ExpectedCRC: resp.Metadata.ExpectedCRC}
+				require.Equal(t, tc.want, got, name)
 			}
 		})
 	}

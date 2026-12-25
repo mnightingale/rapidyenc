@@ -2,9 +2,6 @@ package rapidyenc
 
 import (
 	"bytes"
-	"encoding/binary"
-	"encoding/hex"
-	"errors"
 	"fmt"
 	"strconv"
 	"unicode"
@@ -17,15 +14,13 @@ type responseParser struct {
 	r            *Response
 	settings     *decodeSettings
 	dest         bodyDestination
-	bodyStart    int64 // dest.produced when the current yEnc body started
-	bodyErr      error // what was wrong with an earlier yEnc body
+	part         yencPart // the yEnc part being read
+	partStart    int64    // dest.produced when part started
+	partErr      error    // what was wrong with an earlier part
+	dataPart     yencPart // the first part with data, if partStart is above 0
 	yenc         bodyDecoder
 	eof          bool
 	body         bool
-	hasPart      bool
-	hasBegin     bool
-	hasEnd       bool
-	hasCrc       bool
 	hasEmptyLine bool   // for article requests has the empty line separating headers and body been seen
 	fileName     string // the last =ybegin name, kept across responses
 }
@@ -50,67 +45,63 @@ func (p *responseParser) feed(buf []byte) (consumed int, done bool, err error) {
 	return n, false, nil
 }
 
+// fill puts the decoded body into the response, with what the headers and trailer
+// of its part say.
+func (p *responseParser) fill() {
+	p.dest.fill(p.r)
+	if p.r.Metadata.Format == FormatYenc {
+		part := &p.part
+		if p.partStart > 0 {
+			part = &p.dataPart
+		}
+		part.describe(&p.r.Metadata)
+	}
+}
+
 func (p *responseParser) metaError() error {
 	if p.dest.oversized {
 		return fmt.Errorf("[rapidyenc] body larger than %d bytes discarded: %w", maxBodySize, ErrBodyTooLarge)
 	}
 	if p.r.Metadata.Format == FormatYenc {
-		if p.bodyErr != nil {
-			return p.bodyErr
+		if p.partErr != nil {
+			return p.partErr
 		}
-		return p.checkBody()
+		return p.checkPart()
 	}
 	return nil
 }
 
-// checkBody checks the current yEnc body against its own headers and trailer.
-func (p *responseParser) checkBody() error {
-	if !p.hasBegin {
-		return fmt.Errorf("[rapidyenc] end of article without finding \"=ybegin\" header: %w", ErrDataMissing)
-	}
-	if !p.hasEnd {
-		return fmt.Errorf("[rapidyenc] yEnc body without a \"=yend\" trailer: %w", ErrDataCorruption)
-	}
-	size := p.dest.produced - p.bodyStart
-	if p.bodyStart > 0 && (size > 0 || p.hasPart) {
-		// Data may hold only one body, and Offset and PartSize have to stay its own
+// checkPart checks the current yEnc part, given the ones before it.
+func (p *responseParser) checkPart() error {
+	size := p.dest.produced - p.partStart
+	if p.partStart > 0 && size > 0 {
 		return fmt.Errorf("[rapidyenc] a second body in one response: %w", ErrDataCorruption)
 	}
-	if (!p.hasPart && p.r.Metadata.FileSize > 0 && p.r.Metadata.FileSize != size) || (p.hasPart && p.r.Metadata.PartSize != size) {
-		return fmt.Errorf("[rapidyenc] expected size %d but got %d: %w", p.r.Metadata.PartSize, size, ErrDataCorruption)
-	}
-	// Only one body can have data here, so its CRC is that of the response
+	// Only one part can have data here, so its CRC is that of the response
 	var crc uint32
 	if size > 0 {
 		crc = p.dest.crc
 	}
-	if p.hasCrc && p.r.Metadata.ExpectedCRC != crc {
-		return fmt.Errorf("[rapidyenc] expected decoded data to have CRC32 hash %#08x but got %#08x: %w", p.r.Metadata.ExpectedCRC, crc, ErrCrcMismatch)
-	}
-	return nil
+	return p.part.check(size, crc)
 }
 
-// finishBody is called before a =ybegin or =ypart line is read. A body that had
-// data or a =yend ends there: it is checked while its metadata is still there,
-// and the trailer state is reset for the next one. Without either, the line adds
-// to the headers of the same body, like a =ypart after its =ybegin.
-func (p *responseParser) finishBody() {
-	if !p.hasEnd && p.dest.produced == p.bodyStart {
+// nextPart is called before a =ybegin or =ypart line is read. The line starts a
+// new part if the current one has data or a =yend. Without either, it adds to the
+// headers of the current part, like a =ypart after its =ybegin.
+func (p *responseParser) nextPart() {
+	size := p.dest.produced - p.partStart
+	if !p.part.hasEnd && size == 0 {
 		return
 	}
-	if p.bodyErr == nil {
-		p.bodyErr = p.checkBody()
+	if p.partErr == nil {
+		p.partErr = p.checkPart()
 	}
+	if p.partStart == 0 && size > 0 {
+		p.dataPart = p.part
+	}
+	p.part = yencPart{}
+	p.partStart = p.dest.produced
 	p.dest.endBody()
-	p.bodyStart = p.dest.produced
-	p.hasEnd = false
-	p.hasCrc = false
-	if p.bodyStart == 0 {
-		// An empty body leaves nothing behind. Once there is data, where it
-		// goes stays as it is.
-		p.hasPart = false
-		p.r.Metadata.Offset, p.r.Metadata.PartSize = 0, 0
-	}
 }
 
 func (p *responseParser) decode(buf []byte) (read int, err error) {
@@ -160,7 +151,7 @@ func (p *responseParser) decode(buf []byte) (read int, err error) {
 		case FormatUnknown:
 			p.r.Metadata.Lines = append(p.r.Metadata.Lines, string(line))
 		case FormatYenc:
-			p.processYencHeader(line)
+			p.processYencLine(line)
 			if p.body {
 				n, err := p.decodeYenc(buf)
 				read += int(n)
@@ -464,143 +455,20 @@ func (p *responseParser) startYencBody() {
 	p.yenc.start()
 }
 
-func (p *responseParser) processYencHeader(line []byte) {
-	var err error
-	if bytes.HasPrefix(line, []byte("=ybegin ")) {
-		p.finishBody()
-		repeated := p.hasBegin
-		p.hasBegin = true
-		line = line[len("=ybegin"):]
-		// name= is the last key, so text that looks like a key inside it isn't one
-		attrs, _, _ := bytes.Cut(line, []byte(" name="))
-		if name, err := extractBytes(line, []byte(" name=")); err == nil {
-			// Parts of one file arrive in sequence, so the name rarely changes.
-			if string(name) != p.fileName {
-				p.fileName = string(name)
-			}
-			p.r.Metadata.FileName = p.fileName
-		}
-		p.r.Metadata.FileSize, _ = extractInt(attrs, []byte(" size="))
-		if p.r.Metadata.PartNumber, err = extractInt(attrs, []byte(" part=")); err != nil {
-			// Not multi-part, so body starts immediately after =ybegin
-			p.startYencBody()
-			p.r.Metadata.PartSize = p.r.Metadata.FileSize
-		}
-		p.r.Metadata.TotalParts, _ = extractInt(attrs, []byte(" total="))
-		if repeated {
-			p.dest.place(bodyRange{invalid: "a second =ybegin in one response"})
-		} else if p.body {
-			end := p.r.Metadata.FileSize
-			if end <= 0 {
-				end = -1
-			}
-			p.dest.place(bodyRange{end: end})
-		}
-	} else if bytes.HasPrefix(line, []byte("=ypart ")) {
-		// =ypart signals start of body data in multi-part files
-		p.finishBody()
-		repeated := p.hasPart
-		p.hasPart = true
+// processYencLine reads a line outside a yEnc body, which is a header or trailer
+// line of a part or has no meaning.
+func (p *responseParser) processYencLine(line []byte) {
+	header := bytes.HasPrefix(line, []byte("=ybegin ")) || bytes.HasPrefix(line, []byte("=ypart "))
+	if header {
+		p.nextPart()
+	}
+	if p.part.read(line, p.fileName) {
 		p.startYencBody()
-		line = line[len("=ypart"):]
-		var begin int64
-		valid := false
-		// Convert from 1-based to 0-based indexing, ignoring a begin below 1
-		// which would put Offset before the start of the file
-		if b, err := extractInt(line, []byte(" begin=")); err == nil && b >= 1 {
-			begin = b
-			p.r.Metadata.Offset = begin - 1
+	}
+	if header {
+		p.dest.place(p.part.fileRange())
+		if p.part.FileName != "" {
+			p.fileName = p.part.FileName
 		}
-		if end, err := extractInt(line, []byte(" end=")); err == nil && end >= begin {
-			p.r.Metadata.PartSize = end - p.r.Metadata.Offset
-			valid = begin >= 1
-		}
-		part := bodyRange{
-			start:    p.r.Metadata.Offset,
-			end:      p.r.Metadata.Offset + p.r.Metadata.PartSize,
-			dataSize: p.r.Metadata.PartSize,
-		}
-		if repeated {
-			part.invalid = "a second =ypart in one response"
-		} else if !valid {
-			part.invalid = "=ypart without a valid begin and end"
-		}
-		p.dest.place(part)
-	} else if bytes.HasPrefix(line, []byte("=yend ")) {
-		p.hasEnd = true
-		line = line[len("=yend"):]
-		if crc, err := extractCRC(line, []byte(" pcrc32=")); err == nil {
-			p.r.Metadata.ExpectedCRC = crc
-			p.hasCrc = true
-		} else if crc, err := extractCRC(line, []byte(" crc32=")); err == nil {
-			p.r.Metadata.ExpectedCRC = crc
-			p.hasCrc = true
-		}
-		p.r.Metadata.EndSize, _ = extractInt(line, []byte(" size="))
 	}
-}
-
-func extractString(data, substr []byte) (string, error) {
-	b, err := extractBytes(data, substr)
-	return string(b), err
-}
-
-func extractBytes(data, substr []byte) ([]byte, error) {
-	start := bytes.Index(data, substr)
-	if start == -1 {
-		return nil, errKeyNotFound
-	}
-
-	data = data[start+len(substr):]
-	if end := bytes.IndexAny(data, "\x00\r\n"); end != -1 {
-		return data[:end], nil
-	}
-
-	return data, nil
-}
-
-func extractInt(data, substr []byte) (int64, error) {
-	start := bytes.Index(data, substr)
-	if start == -1 {
-		return 0, errKeyNotFound
-	}
-
-	data = data[start+len(substr):]
-	if end := bytes.IndexAny(data, "\x00\x20\r\n"); end != -1 {
-		return strconv.ParseInt(string(data[:end]), 10, 64)
-	}
-
-	return strconv.ParseInt(string(data), 10, 64)
-}
-
-var (
-	errKeyNotFound = errors.New("key not found")
-	errCrcNotfound = errors.New("crc not found")
-)
-
-// extractCRC converts a hexadecimal representation of a crc32 hash
-func extractCRC(data, substr []byte) (uint32, error) {
-	start := bytes.Index(data, substr)
-	if start == -1 {
-		return 0, errCrcNotfound
-	}
-
-	data = data[start+len(substr):]
-	end := bytes.IndexAny(data, "\x00\x20\r\n")
-	if end != -1 {
-		data = data[:end]
-	}
-
-	// Take up to the last 8 characters
-	parsed := data[len(data)-min(8, len(data)):]
-
-	// Left pad unexpected length with 0
-	if len(parsed) != 8 {
-		padded := []byte("00000000")
-		copy(padded[8-len(parsed):], parsed)
-		parsed = padded
-	}
-
-	_, err := hex.Decode(parsed, parsed)
-	return binary.BigEndian.Uint32(parsed), err
 }

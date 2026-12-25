@@ -12,6 +12,9 @@ type Meta struct {
 	PartSize   int64 // Size of the unencoded data
 }
 
+// ResponseMeta describes a decoded response. If it held more than one yEnc part,
+// Meta, EndSize and ExpectedCRC are those of the first part with data, which
+// Response.Data starts with.
 type ResponseMeta struct {
 	Meta
 	BytesProduced int64
