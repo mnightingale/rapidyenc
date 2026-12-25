@@ -27,8 +27,8 @@ type responseParser struct {
 	hasBegin     bool
 	hasEnd       bool
 	hasCrc       bool
-	hasEmptyLine bool // for article requests has the empty line separating headers and body been seen
-	oversized    bool // the body outgrew maxBodySize and was discarded
+	hasEmptyLine bool   // for article requests has the empty line separating headers and body been seen
+	oversized    bool   // the body outgrew maxBodySize and was discarded
 	fileName     string // the last =ybegin name, kept across responses
 }
 
@@ -310,7 +310,7 @@ func (p *responseParser) computeExpectedSize() int {
 // p.r.Data is handed to the caller and keeps its capacity for the lifetime of
 // the response, so any growth beyond the decoded length is overhead the caller
 // cannot reclaim. Decoding never produces more bytes than it consumes, so
-// decodeYenc feeds the decoder no more input than p.r.Data has room for.
+// decodeYenc feeds the decoder no more input than its output has room for.
 func (p *responseParser) ensureData() {
 	if p.r.Data != nil {
 		return
@@ -329,6 +329,15 @@ func (p *responseParser) makeRoom() {
 	newData := make([]byte, len(p.r.Data), min(2*cap(p.r.Data), maxBodySize))
 	copy(newData, p.r.Data)
 	p.r.Data = newData
+}
+
+// discardBody drops a body that has outgrown maxBodySize. The rest of it is
+// still decoded, to stay in step, but not kept.
+func (p *responseParser) discardBody() {
+	p.oversized = true
+	p.r.Data = p.r.Data[:0]
+	p.r.Metadata.BytesProduced = 0
+	p.r.Metadata.CRC = 0
 }
 
 // hasSink is whether the body goes to a sink rather than into p.r.Data.
@@ -430,10 +439,7 @@ func (p *responseParser) keep(decoded []byte) {
 		p.writeSink(decoded)
 	} else {
 		if len(p.r.Data)+len(decoded) > maxBodySize {
-			p.oversized = true
-			p.r.Data = p.r.Data[:0]
-			p.r.Metadata.BytesProduced = 0
-			p.r.Metadata.CRC = 0
+			p.discardBody()
 			return
 		}
 		p.r.Data = p.r.Data[:len(p.r.Data)+len(decoded)]
@@ -443,7 +449,8 @@ func (p *responseParser) keep(decoded []byte) {
 }
 
 // decodeYenc decodes body data from buf into p.r.Data, or the sink, until buf
-// runs out or the body ends, in chunks that fit p.r.Data.
+// runs out or the body ends, in chunks that fit p.r.Data. Once p.r.Data holds
+// maxBodySize bytes, or the body was discarded, it decodes into scratch.
 func (p *responseParser) decodeYenc(buf []byte) (consumed int, err error) {
 	if len(buf) == 0 {
 		return 0, nil
@@ -572,10 +579,7 @@ func (p *responseParser) decodeUU(line []byte) error {
 		}
 
 		if !p.oversized && len(p.r.Data)+len(decoded) > maxBodySize {
-			p.oversized = true
-			p.r.Data = p.r.Data[:0]
-			p.r.Metadata.BytesProduced = 0
-			p.r.Metadata.CRC = 0
+			p.discardBody()
 		}
 		if len(decoded) > 0 && !p.oversized {
 			p.r.Data = append(p.r.Data, decoded...)

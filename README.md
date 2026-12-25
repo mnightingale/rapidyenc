@@ -103,6 +103,8 @@ if response != nil && response.Data != nil {
 }
 ```
 
+A body larger than 10 MiB fails with `ErrBodyTooLarge` whatever the capacity of the buffer. A yEnc body streamed to a sink is not limited.
+
 #### Expect
 
 `Expect` records that a request has been sent, so its response can be paired with it. Responses come back in the order the requests went out, so the decoder holds the queue itself rather than relying on the caller to keep one in step. The value passed is opaque and comes back as `Response.Request`.

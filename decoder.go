@@ -54,7 +54,7 @@ func WithSinkEnd(end int64) ExpectOption {
 type decodeSettings struct {
 	statusLineConsumed bool // Has the caller already consumed the status line; if so trust that it is a multiline response
 	dataFunc           func() []byte
-	scratch            []byte // decode target when a response is streamed to a sink instead of buffered
+	scratch            []byte // decode target for output that does not go straight into Response.Data
 }
 
 // decodeScratch returns a reusable buffer of exactly n bytes to decode into.
@@ -93,7 +93,7 @@ func WithBufferSize(size int) DecoderOption {
 }
 
 // WithDataFunc allows a function to be called when responses need a []byte, for example from a sync.Pool to
-// reduce GC pressure
+// reduce GC pressure. A buffer larger than 10 MiB does not raise the limit on Response.Data, see ErrBodyTooLarge.
 func WithDataFunc(dataFunc func() []byte) DecoderOption {
 	return func(d *Decoder) {
 		d.settings.dataFunc = dataFunc
