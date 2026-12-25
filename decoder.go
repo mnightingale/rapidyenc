@@ -237,8 +237,7 @@ func (d *Decoder) pair(response *Response) {
 		d.inFlight = pending.request
 		d.hasInFlight = true
 		response.Request = pending.request
-		response.sink = pending.sink
-		response.sinkEnd = pending.sinkEnd
+		d.parser.dest.useSink(pending.sink, pending.sinkEnd)
 	}
 	d.mu.Unlock()
 }
@@ -261,6 +260,7 @@ func (d *Decoder) Next() (*Response, error) {
 	response := &Response{}
 	started, err := d.readResponse(response)
 	finished := d.parser.eof
+	d.parser.dest.fill(response)
 	d.parser.reset(nil, nil)
 
 	if finished {

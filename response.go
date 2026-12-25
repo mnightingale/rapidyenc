@@ -1,7 +1,5 @@
 package rapidyenc
 
-import "io"
-
 type Response struct {
 	Metadata ResponseMeta
 	// Data holds the decoded payload. It stays nil when the response was streamed
@@ -17,8 +15,6 @@ type Response struct {
 	// SinkError is the error the failed write returned, held rather than returned
 	// from Next so the response could be read to its end first.
 	SinkError error
-	sink      io.WriterAt // where the body goes instead of Data, if set
-	sinkEnd   int64       // bound given to WithSinkEnd, 0 for none
 }
 
 const nntpHelp = 100
