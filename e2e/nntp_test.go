@@ -171,11 +171,19 @@ func TestNNTPPipeline(t *testing.T) {
 func TestNNTPCutOff(t *testing.T) {
 	data := yenc.Data(yenc.Random, 8192, 9)
 	lines := yenc.Encode("x.bin", data, yenc.Options{})
-	c := connect(t, [][]string{lines}, fakeserver.Faults{DropInMultiline: map[string]int{"BODY": 5}})
+	// DropInMultiline counts the status line and =ybegin before the data.
+	const bodyLines = 3
+	c := connect(t, [][]string{lines}, fakeserver.Faults{DropInMultiline: map[string]int{"BODY": 2 + bodyLines}})
 	c.send(t, "BODY 1")
 	r := c.next(t, 222, io.ErrUnexpectedEOF)
-	if len(r.Data) == 0 || !bytes.HasPrefix(data, r.Data) || r.Metadata.BytesProduced != int64(len(r.Data)) {
-		t.Fatalf("partial body: %d bytes, metadata %+v", len(r.Data), r.Metadata)
+
+	// Each escape adds one byte to the encoded line.
+	want := 0
+	for _, line := range lines[1 : 1+bodyLines] {
+		want += len(line) - strings.Count(line, "=")
+	}
+	if !bytes.Equal(r.Data, data[:want]) || r.Metadata.BytesProduced != int64(want) {
+		t.Fatalf("partial body: got %d bytes, metadata %+v, want %d bytes", len(r.Data), r.Metadata, want)
 	}
 	if r, err := c.dec.Next(); r != nil || !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("response present=%t, err=%v, want nil and unexpected EOF on the next call", r != nil, err)
