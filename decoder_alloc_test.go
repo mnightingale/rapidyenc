@@ -143,3 +143,19 @@ func TestDecodeUUWithDataFunc(t *testing.T) {
 		}
 	}
 }
+
+func TestDecodeUUAllocationsIndependentOfLength(t *testing.T) {
+	buf := make([]byte, 0, 1<<20)
+	allocs := func(lines int) float64 {
+		article := strings.NewReader(uuArticle(bytes.Repeat([]byte("abcdefghi"), 5*lines)))
+		dec := NewDecoder(article, WithStatusLineAlreadyRead(), WithDataFunc(func() []byte { return buf }))
+		return testing.AllocsPerRun(20, func() {
+			_, err := article.Seek(0, io.SeekStart)
+			require.NoError(t, err)
+			response, err := dec.Next()
+			require.NoError(t, err)
+			require.Len(t, response.Data, 45*lines)
+		})
+	}
+	require.Equal(t, allocs(10), allocs(1000))
+}
