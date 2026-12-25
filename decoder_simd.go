@@ -4,6 +4,7 @@ package rapidyenc
 
 import (
 	"bytes"
+	"math/bits"
 	"sync"
 	"unsafe"
 )
@@ -66,6 +67,58 @@ var buildCompactLUT = sync.OnceFunc(func() {
 // ahead into. It returns how many bytes it consumed and produced, then the
 // escFirst and nextMask to carry into the next call.
 type blockDecoder func(dest, src []byte, escFirst uint64, nextMask uint16) (int, int, uint64, uint16)
+
+// commonDecoder is a loop over 64-byte blocks that holds escapes and line breaks
+// but nothing rarer. It stops before a block with a line event (see
+// hasLineEvent) or an escaped special character, and reports that in stopped.
+// It reads up to commonReadAhead bytes past a block.
+type commonDecoder func(dest, src []byte, escFirst uint64) (consumed, produced int, esc uint64, stopped bool)
+
+const commonReadAhead = 4
+
+// withCommonLoop is the kernel that decodes with common and hands each block
+// common stops at to full. readAhead is how far full reads past a block.
+func withCommonLoop(common commonDecoder, full blockDecoder, readAhead int) blockDecoder {
+	return func(dest, src []byte, escFirst uint64, nextMask uint16) (int, int, uint64, uint16) {
+		consumed, produced := 0, 0
+		for {
+			if nextMask == 0 {
+				c, p, esc, stopped := common(dest[produced:], src[consumed:], escFirst)
+				consumed += c
+				produced += p
+				escFirst = esc
+				if !stopped {
+					return consumed, produced, escFirst, 0
+				}
+			}
+
+			if len(src)-consumed < 64+readAhead {
+				return consumed, produced, escFirst, nextMask
+			}
+			block := src[consumed : consumed+64+readAhead]
+			c, p, esc, next := full(dest[produced:], block, escFirst, nextMask)
+			consumed += c
+			produced += p
+			escFirst, nextMask = esc, next
+			if c == 0 {
+				return consumed, produced, escFirst, nextMask
+			}
+		}
+	}
+}
+
+// hasLineEvent reports whether the block at s has a line event: a \r\n followed
+// by a dot to unstuff or by "=y". maskNl marks the \r and \n of the block. It
+// can also be true for a block without one, unless that block has exactly one
+// line break.
+func hasLineEvent(s unsafe.Pointer, maskNl uint64) bool {
+	i := bits.TrailingZeros64(maskNl)
+	w := *(*uint32)(unsafe.Add(s, i))
+	run := maskNl >> (i & 63)
+	return run > 3 || run == 3 && uint16(w) != 0x0a0d || // \r\n
+		w&0xffffff == 0x2e0a0d || // \r\n.
+		w == 0x793d0a0d // \r\n=y
+}
 
 func decodeSIMD(
 	width int,
