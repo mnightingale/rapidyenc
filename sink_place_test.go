@@ -131,6 +131,21 @@ func TestSinkRejectsSecondBody(t *testing.T) {
 	}
 }
 
+// The place in the sink was the first body's, even though that one was empty.
+func TestSinkRejectsBodyAfterEmptyOne(t *testing.T) {
+	article := "222 0 <p@x>\r\n=ybegin line=128 size=0 name=a\r\n=yend size=0\r\n" +
+		"=ypart begin=2 end=2\r\n\x8c\r\n=yend size=1 pcrc32=71beeff9\r\n.\r\n"
+	sink := new(recordingWriterAt)
+	dec := NewDecoder(strings.NewReader(article + followUp))
+	dec.Expect("request", sink)
+
+	resp, _ := dec.Next()
+	require.True(t, resp.SinkFailed)
+	require.ErrorIs(t, resp.SinkError, ErrNotPlaced)
+	require.Zero(t, sink.writes)
+	requireFollowUp(t, dec)
+}
+
 // A =ypart inside a body that has already started must not move it.
 func TestSinkRejectsPartAfterBodyBytes(t *testing.T) {
 	sink := new(recordingWriterAt)

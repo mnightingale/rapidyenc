@@ -177,6 +177,72 @@ func TestEmptySecondBody(t *testing.T) {
 	requireFollowUp(t, dec)
 }
 
+// Each body is checked against its own headers and trailer, and only one body in
+// a response may have data. "\x8b" decodes to "a" and "\x8c" to "b".
+func TestSecondBodyChecks(t *testing.T) {
+	const (
+		emptyBody = "=ybegin line=128 size=0 name=e\r\n=yend size=0\r\n"
+		emptyCRC  = "=ybegin line=128 size=0 name=e\r\n=yend size=0 crc32=00000000\r\n"
+		emptyPart = "=ybegin part=1 total=2 line=128 size=2 name=f\r\n=ypart begin=5 end=4\r\n=yend size=0 part=1\r\n"
+		single    = "=ybegin line=128 size=1 name=f\r\n\x8b\r\n=yend size=1 crc32=e8b7be43\r\n"
+		noSize    = "=ybegin line=128 name=f\r\n\x8b\r\n=yend size=1\r\n"
+		begin1    = "=ybegin part=1 total=2 line=128 size=2 name=f\r\n"
+		part1     = "=ypart begin=1 end=1\r\n"
+		data1     = "\x8b\r\n=yend size=1 part=1 pcrc32=e8b7be43\r\n"
+		part2     = "=ybegin part=2 total=2 line=128 size=2 name=f\r\n=ypart begin=2 end=2\r\n\x8c\r\n=yend size=1 part=2 pcrc32=71beeff9\r\n"
+	)
+	cases := []struct {
+		name, bodies string
+		want         error
+		data         string
+	}{
+		{"empty then single", emptyBody + single, nil, "a"},
+		{"empty with crc then single without", emptyCRC + "=ybegin line=128 size=1 name=f\r\n\x8b\r\n=yend size=1\r\n", nil, "a"},
+		{"empty part then single", emptyPart + single, nil, "a"},
+		{"empty part then single without size", emptyPart + noSize, nil, "a"},
+		{"single then empty with crc", single + emptyCRC, nil, "a"},
+		{"repeated =ypart", begin1 + part1 + part1 + data1, nil, "a"},
+		{"repeated =ybegin", begin1 + begin1 + part1 + data1, nil, "a"},
+
+		{"empty then no =yend", emptyBody + "=ybegin line=128 size=1 name=f\r\n\x8b\r\n", ErrDataCorruption, "a"},
+		{"no =yend then empty", "=ybegin line=128 size=1 name=f\r\n\x8b\r\n" + emptyBody, ErrDataCorruption, "a"},
+		{"no =yend then =ypart", "=ybegin line=128 size=1 name=f\r\n\x8b\r\n=ypart begin=1 end=1\r\n=yend size=1\r\n", ErrDataCorruption, "a"},
+		{"two parts", begin1 + part1 + data1 + part2, ErrDataCorruption, "ab"},
+		{"two bodies without size", noSize + noSize, ErrDataCorruption, "aa"},
+		{"=ypart without a range", "=ybegin part=1 line=128 size=3 name=f\r\n=ypart begin=1 end=3\r\n\x8b\x8b\x8b\r\n=yend size=3\r\n" +
+			"=ypart \r\n\x8b\x8b\x8b\r\n=yend size=3\r\n", ErrDataCorruption, "aaaaaa"},
+		{"part then empty single", "=ybegin part=2 line=128 size=2 name=f\r\n=ypart begin=2 end=2\r\n\x8b\r\n=yend size=1\r\n" + emptyBody, ErrDataCorruption, "a"},
+		{"part then empty part elsewhere", "=ybegin part=2 line=128 size=2 name=f\r\n=ypart begin=2 end=2\r\n\x8b\r\n=yend size=1\r\n" +
+			"=ybegin line=128 size=0 name=f\r\n=ypart begin=1 end=0\r\n=yend size=0\r\n", ErrDataCorruption, "a"},
+		{"single then missing data", single + "=ybegin line=128 size=1 name=f\r\n=yend size=1\r\n", ErrDataCorruption, "a"},
+		{"missing data then single", "=ybegin line=128 size=5 name=f\r\n=yend size=5\r\n" + single, ErrDataCorruption, "a"},
+
+		{"bad crc then empty", "=ybegin line=128 size=1 name=f\r\n\x8b\r\n=yend size=1 crc32=deadbeef\r\n" + emptyBody, ErrCrcMismatch, "a"},
+		{"bad crc then two empty", "=ybegin line=128 size=1 name=f\r\n\x8b\r\n=yend size=1 crc32=deadbeef\r\n" + emptyBody + emptyBody, ErrCrcMismatch, "a"},
+		{"empty then bad crc", emptyBody + "=ybegin line=128 size=1 name=f\r\n\x8b\r\n=yend size=1 crc32=deadbeef\r\n", ErrCrcMismatch, "a"},
+		{"single then empty with bad crc", single + "=ybegin line=128 size=0 name=e\r\n=yend size=0 crc32=e8b7be43\r\n", ErrCrcMismatch, "a"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wire := "222 0 <s@x>\r\n" + tc.bodies + ".\r\n" + followUp
+			readers := map[string]io.Reader{
+				"whole":    strings.NewReader(wire),
+				"one byte": iotest.OneByteReader(strings.NewReader(wire)),
+			}
+			for name, r := range readers {
+				dec := NewDecoder(r)
+				resp, err := dec.Next()
+				require.ErrorIs(t, err, tc.want, name)
+				require.Equal(t, tc.data, string(resp.Data), name)
+				if tc.want == nil {
+					require.Zero(t, resp.Metadata.Offset, name)
+				}
+				requireFollowUp(t, dec, name)
+			}
+		})
+	}
+}
+
 // Data starts with room for 1024 bytes when there is no =ypart, so after 1023
 // bytes the next line's "=" has room for one decoded byte.
 func TestEscapeWithOneByteOfRoom(t *testing.T) {
