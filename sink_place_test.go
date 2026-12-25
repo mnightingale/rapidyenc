@@ -52,6 +52,20 @@ func TestSinkPlacesPartWithoutPartNumber(t *testing.T) {
 	requireFollowUp(t, dec)
 }
 
+// Without part= the =ybegin size could be the body's, until a =ypart follows.
+func TestSinkPlacesPartWithoutPartNumberOfLargerFile(t *testing.T) {
+	sink := new(recordingWriterAt)
+	dec := NewDecoder(strings.NewReader(partArticle("=ybegin line=128 size=1000 name=f\r\n=ypart begin=1 end=100\r\n", 100) + followUp))
+	dec.Expect("request", sink, WithSinkEnd(500))
+
+	resp, err := dec.Next()
+	require.NoError(t, err)
+	require.False(t, resp.SinkFailed)
+	require.Zero(t, sink.min)
+	require.Equal(t, int64(100), sink.max)
+	requireFollowUp(t, dec)
+}
+
 func TestSinkRejectsUnplaceableBodies(t *testing.T) {
 	cases := map[string]struct {
 		headers string

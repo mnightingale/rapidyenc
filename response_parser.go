@@ -44,6 +44,7 @@ func (p *responseParser) feed(buf []byte) (consumed int, done bool, err error) {
 		return n, false, err
 	}
 	if p.eof {
+		p.dest.endBody()
 		return n, true, p.metaError()
 	}
 	return n, false, nil

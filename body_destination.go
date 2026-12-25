@@ -18,8 +18,8 @@ type bodyDestination struct {
 	sinkErr   error       // why the body did not reach the sink
 	placed    bodyRange   // the range of the latest headers
 	sinkLimit int64       // sink position no write reaches, -1 for none
-	hasRange  bool        // place was called
-	ended     bool        // a placed body has ended
+	hasRange  bool        // place was given a range the sink could take
+	settled   bool        // placed can no longer change
 	data      []byte
 	produced  int64 // bytes decoded
 	crc       uint32
@@ -46,8 +46,8 @@ func (b *bodyDestination) useSink(sink io.WriterAt, end int64) {
 }
 
 // place gives the range from the headers of the next body. Headers that follow
-// others before any body bytes move the body. Only the first body of a response
-// is written to a sink.
+// others before the body has bytes or ends move the body. Only the first body of a
+// response is written to a sink.
 func (b *bodyDestination) place(r bodyRange) {
 	b.placed = r
 	if r.noOffset {
@@ -59,19 +59,26 @@ func (b *bodyDestination) place(r bodyRange) {
 	switch {
 	case r.invalid != "":
 		b.refuse(r.invalid)
-		return
-	case b.ended:
+	case b.settled:
 		b.refuse("a second body in one response")
+	default:
+		b.hasRange = true
+	}
+}
+
+// settle fixes where in the sink the body goes and how far it may run.
+func (b *bodyDestination) settle() {
+	if b.sink == nil || !b.hasRange || b.settled {
 		return
 	}
-	b.hasRange = true
-	if b.sinkEnd > 0 && r.end > b.sinkEnd {
-		b.refuse(fmt.Sprintf("part ends at %d, past the end of the sink at %d", r.end, b.sinkEnd))
-		return
-	}
-	b.sinkLimit = r.end
-	if b.sinkEnd > 0 && r.end < 0 {
-		b.sinkLimit = b.sinkEnd
+	b.settled = true
+	b.sinkLimit = b.placed.end
+	if b.sinkEnd > 0 {
+		if b.placed.end > b.sinkEnd {
+			b.refuse(fmt.Sprintf("part ends at %d, past the end of the sink at %d", b.placed.end, b.sinkEnd))
+		} else if b.placed.end < 0 {
+			b.sinkLimit = b.sinkEnd
+		}
 	}
 }
 
@@ -85,12 +92,12 @@ func (b *bodyDestination) refuse(reason string) {
 
 // endBody ends the body that was placed last, which may have been empty.
 func (b *bodyDestination) endBody() {
-	b.ended = b.hasRange
+	b.settle()
 }
 
-// room returns where to decode up to n more bytes to. It has room for at least
-// one, but may have room for fewer than n. That is the end of data, or scratch for
-// a sink, once data holds maxBodySize bytes, or once the body was discarded.
+// room returns space to decode up to n more bytes into. It holds at least one
+// byte, but may hold fewer than n. It is the end of data, or scratch for a sink,
+// once data holds maxBodySize bytes, or once the body was discarded.
 func (b *bodyDestination) room(n int) []byte {
 	if b.sink != nil || b.oversized || len(b.data) >= maxBodySize {
 		return b.settings.decodeScratch(n)
@@ -129,6 +136,7 @@ func (b *bodyDestination) keep(decoded []byte) {
 // one, so one failed write would cost the whole connection instead of one article.
 // The response is read to its end with the body discarded instead.
 func (b *bodyDestination) writeSink(decoded []byte) {
+	b.settle()
 	if b.sinkErr != nil {
 		return
 	}
