@@ -463,6 +463,7 @@ func decodeSIMDAVX2[L isa](dest, src []byte, escFirst uint64, nextMask uint16) (
 			}
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return consumed, produced, escFirst, nextMask
 }
 
