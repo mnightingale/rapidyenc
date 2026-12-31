@@ -31,6 +31,8 @@ Requires Go 1.27, built with:
 
 `CGO_ENABLED=0 GOEXPERIMENT=simd`
 
+On `amd64`, also set `GOAMD64=v3` for faster encoding and decoding if every CPU you target has AVX2. The program exits at startup on a CPU without `v3` support.
+
 `DecodeKernel()` and `EncodeKernel()` report which implementation is in use.
 
 If [simd/archsimd](https://pkg.go.dev/simd/archsimd) is promoted from an experiment I expect CGO usage/support will be removed entirely.

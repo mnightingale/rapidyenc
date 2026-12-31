@@ -15,7 +15,7 @@ func archDecodeKernels() []*kernel[blockDecoder] {
 			buildCompactLUT()
 			initNEONDecoder()
 		},
-		blocks: decodeNEON,
+		blocks: withCommonLoop(decodeNEONCommon, decodeNEON, 16),
 	}}
 }
 
@@ -361,6 +361,88 @@ func decodeNEON(dest, src []byte, escFirst uint64, nextMask uint16) (int, int, u
 		}
 	}
 	return consumed, produced, escFirst, nextMask
+}
+
+// decodeNEONCommon is the commonDecoder for NEON.
+func decodeNEONCommon(dest, src []byte, escFirst uint64) (consumed, produced int, esc uint64, stopped bool) {
+	n := len(src)
+	if n < 64+commonReadAhead {
+		return 0, 0, escFirst, false
+	}
+	if len(dest) < n {
+		panic("slice y is shorter than slice x")
+	}
+
+	eq, lut, bitMask := broadcastEQ, specialLut, permuteBitMask
+	c42, c64 := broadcast42, archsimd.BroadcastUint8x16(64)
+
+	// the '=' matches of the vector before A
+	prevEq := broadcastZERO
+	if escFirst > 0 {
+		prevEq = broadcastFF
+	}
+
+	srcP := unsafe.Pointer(&src[0])
+	destP := unsafe.Pointer(&dest[0])
+	for ; consumed+64+commonReadAhead <= n; consumed += 64 {
+		s := unsafe.Add(srcP, consumed)
+		d := unsafe.Add(destP, produced)
+		oDataA, oDataB, oDataC, oDataD := vld1q_u8_x4(s)
+
+		cmpEqA := oDataA.Equal(eq).ToInt8x16().ToBits()
+		cmpEqB := oDataB.Equal(eq).ToInt8x16().ToBits()
+		cmpEqC := oDataC.Equal(eq).ToInt8x16().ToBits()
+		cmpEqD := oDataD.Equal(eq).ToInt8x16().ToBits()
+		masks := addPairs(
+			packBits(
+				lut.LookupOrZero(oDataA).And(bitMask),
+				lut.LookupOrZero(oDataB).And(bitMask),
+				lut.LookupOrZero(oDataC).And(bitMask),
+				lut.LookupOrZero(oDataD).And(bitMask),
+			),
+			packBits(cmpEqA.And(bitMask), cmpEqB.And(bitMask), cmpEqC.And(bitMask), cmpEqD.And(bitMask)),
+		).ReshapeToUint64s()
+		maskNl := masks.GetElem(0)
+		maskEq := masks.GetElem(1)
+		mask := maskNl | maskEq
+
+		if mask == 0 && escFirst == 0 {
+			oDataA.Sub(c42).StoreArray((*[16]uint8)(d))
+			oDataB.Sub(c42).StoreArray((*[16]uint8)(unsafe.Add(d, 16)))
+			oDataC.Sub(c42).StoreArray((*[16]uint8)(unsafe.Add(d, 32)))
+			oDataD.Sub(c42).StoreArray((*[16]uint8)(unsafe.Add(d, 48)))
+			produced += 64
+			continue
+		}
+
+		if hasLineEvent(s, maskNl) || mask&(maskEq<<1|escFirst) != 0 {
+			return consumed, produced, escFirst, true
+		}
+		escFirst = maskEq >> 63
+
+		// subtract 42, or 42+64 after an '='
+		oDataA = oDataA.Sub(c42.Or(cmpEqA.ConcatShiftBytesRight(prevEq, 15).And(c64)))
+		oDataB = oDataB.Sub(c42.Or(cmpEqB.ConcatShiftBytesRight(cmpEqA, 15).And(c64)))
+		oDataC = oDataC.Sub(c42.Or(cmpEqC.ConcatShiftBytesRight(cmpEqB, 15).And(c64)))
+		oDataD = oDataD.Sub(c42.Or(cmpEqD.ConcatShiftBytesRight(cmpEqC, 15).And(c64)))
+		prevEq = cmpEqD
+
+		n16, n32, n48, n64 := dropCounts(mask)
+		oDataA.LookupOrZero(archsimd.LoadUint8x16Array(&compactLUT[mask&0x7fff])).StoreArray((*[16]uint8)(d))
+		oDataB.LookupOrZero(archsimd.LoadUint8x16Array(&compactLUT[(mask>>16)&0x7fff])).StoreArray((*[16]uint8)(unsafe.Add(d, 16-n16)))
+		oDataC.LookupOrZero(archsimd.LoadUint8x16Array(&compactLUT[(mask>>32)&0x7fff])).StoreArray((*[16]uint8)(unsafe.Add(d, 32-n32)))
+		oDataD.LookupOrZero(archsimd.LoadUint8x16Array(&compactLUT[(mask>>48)&0x7fff])).StoreArray((*[16]uint8)(unsafe.Add(d, 48-n48)))
+		produced += 64 - n64
+	}
+	return consumed, produced, escFirst, false
+}
+
+// packBits adds the bytes of a, b, c and d that are 2, 4 and 6 apart within
+// each half, so that adding adjacent bytes of the result gives 8 mask bytes.
+func packBits(a, b, c, d archsimd.Uint8x16) archsimd.Uint8x16 {
+	ab := a.ReshapeToUint16s().ConcatAddPairs(b.ReshapeToUint16s())
+	cd := c.ReshapeToUint16s().ConcatAddPairs(d.ReshapeToUint16s())
+	return ab.ConcatAddPairs(cd).ReshapeToUint8s()
 }
 
 // setNextMask mirrors decoder_set_nextMask (no backtracking)

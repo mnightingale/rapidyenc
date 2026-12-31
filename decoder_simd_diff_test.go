@@ -123,6 +123,7 @@ func TestDecodeSIMDBoundaries(t *testing.T) {
 	seqs := []string{
 		"\r\n.", "\r\n.\r\n", "\r\n=y", "\r\n.=y", "\r\n..", "=y", "=\r\n", "====", "==", "=",
 		"\r\n.=A", "\r\n.\r", "\r\n.\n", "\r\n\r\n.\r\n",
+		"\r\r\n.", "\n\r\n.", "\r\r\n=y", "\n\r\n=y", "\n\r\n.\r\n", "\r\n.a\r\n.",
 	}
 	eachKernel(t, decodeKernels, func(t *testing.T, k *kernel[blockDecoder]) {
 		for _, seq := range seqs {
