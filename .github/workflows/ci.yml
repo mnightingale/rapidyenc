@@ -67,6 +67,13 @@ jobs:
         with:
           paths: "unit-tests-*.xml"
 
+      - name: Test NNTP over TCP
+        working-directory: e2e
+        env:
+          CGO_ENABLED: ${{ matrix.config.cgo_enabled }}
+          GOEXPERIMENT: ${{ matrix.config.goexperiment }}
+        run: go test -mod=readonly -count=1 -timeout=90s ./...
+
   # Runs the no-cgo SIMD tests on an emulated Ice Lake server CPU (AVX-512
   # VBMI2) under Intel SDE, so the VBMI2 decode and encode kernels are tested
   # without AVX-512 hardware.

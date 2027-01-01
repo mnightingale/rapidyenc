@@ -5,9 +5,13 @@ updates:
     schedule:
       interval: weekly
   - package-ecosystem: gomod
-    directory: /
+    directories:
+      - /
+      - /e2e
     schedule:
       interval: weekly
+    allow:
+      - dependency-type: all
     groups:
       go-modules:
         patterns: ["*"]
